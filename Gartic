@@ -12,8 +12,8 @@
     Original Angular + Firebase project by Julia Hainz and Regina Schrattmaier (2021).
     Avatar illustrations: Freepik from Flaticon (credited in the original project).
     Solo + bots and Pass & play run 100% offline with zero network requests.
-    Online rooms use WebRTC P2P with AES-GCM-encrypted MQTT-over-WSS signaling and relay fallback
-    (public brokers by default; optional same-origin/custom broker, see relay-server.mjs).
+    Online rooms use WebRTC P2P + AES-GCM-encrypted MQTT-over-WSS with multi-provider hot failover
+    (EMQX / HiveMQ / ConnectMQ, optional same-origin/custom HTTP-polling + WS relay: relay-server.mjs).
   -->
   <style>
     :root {
@@ -490,6 +490,9 @@
     .online-error { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; padding: 10px 12px; border-radius: 11px; background: rgba(251, 113, 133, .12); border: 1px solid rgba(251, 113, 133, .36); color: #fecdd3; font-size: .8rem; line-height: 1.4; }
     .online-error .ic { flex: 0 0 auto; margin-top: 1px; }
     .online-connecting { margin-top: 14px; }
+    .online-preview-note { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; padding: 10px 12px; border-radius: 11px; background: rgba(245, 179, 66, .10); border: 1px solid rgba(245, 179, 66, .32); color: #fde4ad; font-size: .78rem; line-height: 1.45; }
+    .online-preview-note .ic { flex: 0 0 auto; margin-top: 2px; color: var(--amber-hi); }
+    #relayTestResults { font-size: .76rem; }
     .relay-advanced { margin-top: 10px; }
     .relay-advanced code { font-size: .72rem; color: var(--purple-soft); }
     .invite-panel { display: flex; align-items: center; gap: 18px; padding: 15px 18px; margin-bottom: 0; background: linear-gradient(135deg, rgba(124, 58, 237, .2), rgba(26, 19, 40, .92) 62%); border-color: rgba(152, 128, 255, .32); }
@@ -3196,11 +3199,13 @@ class DrawingReplayer {
    fallback relay), while gameplay upgrades to direct DTLS-encrypted WebRTC DataChannels to the host.
    An optional same-origin / custom MQTT-over-WSS broker (see relay-server.mjs) can be used instead.
 */
-const NET_VERSION = 1;
+const NET_VERSION = 2;
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const PUBLIC_BROKERS = [
   "wss://broker.emqx.io:8084/mqtt",
-  "wss://broker.hivemq.com:8884/mqtt"
+  "wss://broker.hivemq.com:8884/mqtt",
+  "wss://broker.connectmq.com:8084/mqtt",
+  "wss://broker-cn.emqx.io:8084/mqtt"
 ];
 const MAX_PLAYERS_ONLINE = 8;
 const MAX_WIRE_PACKET = 220 * 1024;
@@ -3471,9 +3476,11 @@ function mqttPacket(type, flags, body) {
 
 class MqttLink {
   constructor(opts = {}) {
+    this.kind = "ws";
     this.url = "";
     this.ws = null;
     this.connected = false;
+    this.everConnected = false;
     this.closed = false;
     this.clientId = `gp97${randomToken(6)}`;
     this.mid = 1;
@@ -3484,11 +3491,13 @@ class MqttLink {
     this.outbox = [];
     this.onMessage = opts.onMessage || (() => {});
     this.onState = opts.onState || (() => {});
+    this.autoReconnect = opts.autoReconnect !== false;
     this.reconnectTimer = 0;
     this.pingTimer = 0;
     this.lastRx = 0;
     this.attempt = 0;
     this.connectPromise = null;
+    this._generation = 0;
   }
   nextMid() { const m = this.mid++; if (this.mid > 65535) this.mid = 1; return m; }
   async connectAny(urls, perUrlTimeout = 6500) {
@@ -3500,55 +3509,77 @@ class MqttLink {
     }
     throw lastErr || new Error("No relay reachable");
   }
+  _scheduleReconnect() {
+    if (this.closed || !this.autoReconnect || !this.everConnected || this.reconnectTimer) return;
+    const wait = Math.min(12000, 800 * Math.pow(1.65, this.attempt++)) + Math.random() * 350;
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = 0; this._reconnect(); }, wait);
+  }
+  _detachSocket(ws) {
+    if (!ws) return;
+    try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; } catch (_) {}
+  }
   connect(url, timeoutMs = 6500) {
-    if (this.connected && this.url === url) return Promise.resolve(this);
-    if (this.connectPromise) return this.connectPromise;
+    if (this.closed) return Promise.reject(new Error("closed"));
+    if (this.connected && this.url === url && this.ws && this.ws.readyState === WebSocket.OPEN) return Promise.resolve(this);
+    if (this.connectPromise && this.url === url) return this.connectPromise;
+    if (this.connectPromise || this.ws) {
+      this._generation++;
+      this._detachSocket(this.ws);
+      try { if (this.ws) this.ws.close(); } catch (_) {}
+      this.ws = null; this.connected = false; this.connectPromise = null;
+    }
+    clearTimeout(this.reconnectTimer); this.reconnectTimer = 0;
     this.url = url;
+    const gen = ++this._generation;
     this.connectPromise = new Promise((resolve, reject) => {
-      let settled = false;
+      let settled = false, ws = null;
+      const current = () => !this.closed && gen === this._generation && this.ws === ws;
+      const timer = setTimeout(() => fail(new Error("Connection timed out")), timeoutMs);
       const fail = err => {
         if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        this.connectPromise = null;
-        try { if (this.ws) this.ws.close(); } catch (_) {}
+        settled = true; clearTimeout(timer);
+        if (current()) {
+          this.connected = false; this.connectPromise = null; this._stopPing();
+          this._detachSocket(ws);
+          try { if (ws) ws.close(); } catch (_) {}
+          if (this.ws === ws) this.ws = null;
+        }
         reject(err instanceof Error ? err : new Error(String(err || "connect failed")));
       };
-      const timer = setTimeout(() => fail(new Error("Relay timed out")), timeoutMs);
-      let ws;
       try { ws = new WebSocket(url, "mqtt"); } catch (err) { fail(err); return; }
       this.ws = ws;
       ws.binaryType = "arraybuffer";
       ws.onopen = () => {
-        this.rx = new Uint8Array(0);
-        this.lastRx = Date.now();
-        try {
-          ws.send(mqttPacket(1, 0, mqttConcat(mqttStr("MQTT"), new Uint8Array([4, 2, 0, 25]), mqttStr(this.clientId))));
-        } catch (err) { fail(err); }
+        if (!current()) return;
+        this.rx = new Uint8Array(0); this.lastRx = Date.now();
+        try { ws.send(mqttPacket(1, 0, mqttConcat(mqttStr("MQTT"), new Uint8Array([4, 2, 0, 25]), mqttStr(this.clientId)))); }
+        catch (err) { fail(err); }
       };
-      ws.onerror = () => { if (!settled) fail(new Error("Relay connection failed")); };
+      ws.onerror = () => { if (current() && !settled) fail(new Error("WebSocket unavailable")); };
       ws.onclose = () => {
+        if (!current()) return; // A late close from an old attempt must never clobber a newer fallback socket.
         const wasConnected = this.connected;
-        this.connected = false;
-        this._stopPing();
-        for (const [, w] of this.subWait) w.reject(new Error("disconnected"));
+        this.connected = false; this.ws = null; this._stopPing();
+        for (const [, w] of this.subWait) { clearTimeout(w.timer); w.reject(new Error("disconnected")); }
         this.subWait.clear();
-        if (!settled) { fail(new Error("Relay closed")); return; }
-        if (wasConnected) this.onState(false);
-        if (!this.closed) {
-          // Requeue unacknowledged QoS 1 publishes so reconnect flushes them once.
-          for (const [m, w] of this.pubWait) this.outbox.unshift({ ...w.item, mid: m });
-          this.pubWait.clear();
-          clearTimeout(this.reconnectTimer);
-          const wait = Math.min(8000, 900 * Math.pow(1.7, this.attempt++)) + Math.random() * 300;
-          this.reconnectTimer = setTimeout(() => { this._reconnect(); }, wait);
+        for (const [, w] of this.pubWait) {
+          clearTimeout(w.timer);
+          if (w.item.qos > 0 && this.outbox.length < 100) this.outbox.unshift(w.item);
+          w.resolve();
         }
+        this.pubWait.clear();
+        if (!settled) {
+          settled = true; clearTimeout(timer); this.connectPromise = null;
+          reject(new Error("Relay closed during connect")); return;
+        }
+        if (wasConnected) this.onState(false);
+        this._scheduleReconnect();
       };
       ws.onmessage = ev => {
+        if (!current()) return;
         this.lastRx = Date.now();
-        let nb;
-        if (ev.data instanceof ArrayBuffer) nb = new Uint8Array(ev.data);
-        else return;
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const nb = new Uint8Array(ev.data);
         if (this.rx.length + nb.length > MAX_WIRE_PACKET * 2) { try { ws.close(); } catch (_) {} return; }
         const all = new Uint8Array(this.rx.length + nb.length);
         all.set(this.rx); all.set(nb, this.rx.length); this.rx = all;
@@ -3566,19 +3597,17 @@ class MqttLink {
             if (body.length >= 2 && body[1] !== 0) { fail(new Error(`MQTT refused (${body[1]})`)); return; }
             if (!settled) {
               settled = true; clearTimeout(timer); this.connectPromise = null;
-              this.connected = true; this.attempt = 0; this._startPing();
+              this.connected = true; this.everConnected = true; this.attempt = 0; this._startPing();
               resolve(this);
             }
           } else if (type === 9 && body.length >= 3) {
-            const m = (body[0] << 8) | body[1];
-            const w = this.subWait.get(m);
+            const m = (body[0] << 8) | body[1], w = this.subWait.get(m);
             if (w) {
               this.subWait.delete(m); clearTimeout(w.timer);
               if (body[2] === 0x80) w.reject(new Error("Subscription refused")); else w.resolve(body[2]);
             }
           } else if (type === 4 && body.length >= 2) {
-            const m = (body[0] << 8) | body[1];
-            const w = this.pubWait.get(m);
+            const m = (body[0] << 8) | body[1], w = this.pubWait.get(m);
             if (w) { this.pubWait.delete(m); clearTimeout(w.timer); w.resolve(); }
           } else if (type === 3) {
             if (body.length < 2) continue;
@@ -3593,9 +3622,7 @@ class MqttLink {
               if (qos === 1) { try { ws.send(mqttPacket(4, 0, new Uint8Array([pmid >> 8, pmid & 255]))); } catch (_) {} }
             }
             const payload = body.slice(off);
-            if (this.topics.has(topic)) {
-              Promise.resolve().then(() => this.onMessage(topic, payload)).catch(() => {});
-            }
+            if (this.topics.has(topic)) Promise.resolve().then(() => this.onMessage(topic, payload)).catch(() => {});
           }
         }
       };
@@ -3603,20 +3630,14 @@ class MqttLink {
     return this.connectPromise;
   }
   async _reconnect() {
-    if (this.closed || this.connected) return;
+    if (this.closed || this.connected || this.connectPromise) return;
     try {
       await this.connect(this.url, 6500);
-      const topics = Array.from(this.topics);
-      for (const t of topics) await this.subscribe(t);
-      this.onState(true);
-      const pending = this.outbox.splice(0);
-      for (const item of pending) this.publishBytes(item.topic, item.bytes, item.qos, item.mid).catch(() => {});
-    } catch (_) {
       if (this.closed) return;
-      clearTimeout(this.reconnectTimer);
-      const wait = Math.min(10000, 1200 * Math.pow(1.6, this.attempt++));
-      this.reconnectTimer = setTimeout(() => { this._reconnect(); }, wait);
-    }
+      for (const t of Array.from(this.topics)) await this.subscribe(t);
+      this.onState(true);
+      for (const item of this.outbox.splice(0)) this.publishBytes(item.topic, item.bytes, item.qos, item.mid).catch(() => {});
+    } catch (_) { this._scheduleReconnect(); }
   }
   _startPing() {
     this._stopPing();
@@ -3633,24 +3654,25 @@ class MqttLink {
     if (!this.connected) return Promise.resolve(0);
     return new Promise((resolve, reject) => {
       const m = this.nextMid();
-      const timer = setTimeout(() => { this.subWait.delete(m); reject(new Error("SUBACK timeout")); }, 9000);
+      const timer = setTimeout(() => { this.subWait.delete(m); reject(new Error("Subscribe timed out")); }, 8000);
       this.subWait.set(m, { resolve, reject, timer });
-      try {
-        this.ws.send(mqttPacket(8, 2, mqttConcat(new Uint8Array([m >> 8, m & 255]), mqttStr(topic), new Uint8Array([1]))));
-      } catch (err) { clearTimeout(timer); this.subWait.delete(m); reject(err); }
+      try { this.ws.send(mqttPacket(8, 2, mqttConcat(new Uint8Array([m >> 8, m & 255]), mqttStr(topic), new Uint8Array([1])))); }
+      catch (err) { clearTimeout(timer); this.subWait.delete(m); reject(err); }
     });
   }
   publishBytes(topic, bytes, qos = 1, reuseMid = 0) {
     if (this.closed) return Promise.reject(new Error("closed"));
     if (bytes.length > MAX_WIRE_PACKET) return Promise.reject(new Error("packet too large"));
     if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      if (this.outbox.length >= 80) return Promise.reject(new Error("relay queue full"));
-      this.outbox.push({ topic, bytes, qos, mid: reuseMid || 0 });
-      return Promise.resolve();
+      if (qos > 0) {
+        if (this.outbox.length >= 100) return Promise.reject(new Error("relay queue full"));
+        this.outbox.push({ topic, bytes, qos, mid: reuseMid || 0 });
+      }
+      return Promise.resolve(false);
     }
     const head = mqttStr(topic);
     if (qos === 0) {
-      try { this.ws.send(mqttPacket(3, 0, mqttConcat(head, bytes))); return Promise.resolve(); }
+      try { this.ws.send(mqttPacket(3, 0, mqttConcat(head, bytes))); return Promise.resolve(true); }
       catch (err) { return Promise.reject(err); }
     }
     return new Promise((resolve, reject) => {
@@ -3660,34 +3682,397 @@ class MqttLink {
       const waitRec = { resolve, reject, timer: 0, item };
       waitRec.timer = setTimeout(() => {
         if (!this.pubWait.has(m)) return;
-        try { if (this.connected) this.ws.send(pkt(true)); } catch (_) {}
+        try { if (this.connected && this.ws) this.ws.send(pkt(true)); } catch (_) {}
         waitRec.timer = setTimeout(() => {
-          // Never hang a submit forever if a public broker drops a PUBACK; state sync heals gaps.
+          // State sync heals a lost PUBACK; never leave a submit promise hanging forever.
           const w = this.pubWait.get(m);
           if (w) { this.pubWait.delete(m); clearTimeout(w.timer); w.resolve(); }
-        }, 5500);
-      }, 3500);
+        }, 5000);
+      }, 3200);
       this.pubWait.set(m, waitRec);
       try { this.ws.send(pkt(false)); }
-      catch (err) { clearTimeout(timer); this.pubWait.delete(m); this.outbox.push(item); resolve(); }
+      catch (err) {
+        clearTimeout(waitRec.timer); this.pubWait.delete(m);
+        if (this.outbox.length < 100) { this.outbox.push(item); resolve(); } else reject(err);
+      }
     });
   }
   close() {
-    this.closed = true;
-    this.connected = false;
-    clearTimeout(this.reconnectTimer);
-    this._stopPing();
+    this.closed = true; this.connected = false; this._generation++;
+    clearTimeout(this.reconnectTimer); this.reconnectTimer = 0; this._stopPing();
     for (const [, w] of this.subWait) { clearTimeout(w.timer); w.reject(new Error("closed")); }
     this.subWait.clear();
     for (const [, w] of this.pubWait) { clearTimeout(w.timer); w.resolve(); }
-    this.pubWait.clear();
-    this.outbox = [];
-    const ws = this.ws;
-    this.ws = null;
+    this.pubWait.clear(); this.outbox = [];
+    const ws = this.ws; this.ws = null; this.connectPromise = null;
     if (ws) {
-      try { ws.onclose = null; ws.onmessage = null; ws.onerror = null; if (ws.readyState === WebSocket.OPEN) ws.send(new Uint8Array([0xe0, 0])); ws.close(); } catch (_) {}
+      this._detachSocket(ws);
+      try { if (ws.readyState === WebSocket.OPEN) ws.send(new Uint8Array([0xe0, 0])); ws.close(); } catch (_) {}
     }
   }
+}
+
+/* HTTP long-poll transport for relay-server.mjs. It speaks to the same in-memory topic router as
+   /mqtt, so an HTTPS page behind a proxy that blocks WebSocket upgrades can still host/join/play. */
+class HttpRelayLink {
+  constructor(opts = {}) {
+    this.kind = "http";
+    this.url = ""; this.token = ""; this.connected = false; this.everConnected = false; this.closed = false;
+    this.clientId = `gp97h${randomToken(6)}`;
+    this.topics = new Set(); this.outbox = [];
+    this.onMessage = opts.onMessage || (() => {}); this.onState = opts.onState || (() => {});
+    this.connectPromise = null; this._reconnectPromise = null; this._polling = false;
+    this._controllers = new Set();
+  }
+  _credentials() {
+    try { return new URL(this.url, location.href).origin === location.origin ? "same-origin" : "omit"; }
+    catch (_) { return "omit"; }
+  }
+  async _json(op, body = {}, timeoutMs = 7000) {
+    const ctl = new AbortController(); this._controllers.add(ctl);
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const res = await fetch(this.url, {
+        method: "POST", mode: "cors", credentials: this._credentials(), cache: "no-store",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, ...body }), signal: ctl.signal
+      });
+      if (!res.ok) { const e = new Error(res.status === 404 ? "HTTP relay not hosted here" : `HTTP relay ${res.status}`); e.status = res.status; throw e; }
+      const data = await res.json();
+      if (!data || data.ok !== true) { const e = new Error((data && data.error) || "HTTP relay error"); e.status = res.status; throw e; }
+      return data;
+    } catch (err) {
+      if (err && err.name === "AbortError") throw new Error("HTTP relay timed out");
+      throw err;
+    } finally { clearTimeout(timer); this._controllers.delete(ctl); }
+  }
+  connect(url, timeoutMs = 6000) {
+    if (this.closed) return Promise.reject(new Error("closed"));
+    if (this.connected && this.url === url) return Promise.resolve(this);
+    if (this.connectPromise && this.url === url) return this.connectPromise;
+    this.url = url;
+    this.connectPromise = (async () => {
+      const data = await this._json("connect", { clientId: this.clientId, topics: Array.from(this.topics) }, timeoutMs);
+      if (this.closed) throw new Error("closed");
+      this.token = String(data.token || ""); if (!this.token) throw new Error("HTTP relay missing token");
+      this.connected = true; this.everConnected = true;
+      this._pollLoop();
+      return this;
+    })().finally(() => { this.connectPromise = null; });
+    return this.connectPromise;
+  }
+  subscribe(topic) {
+    if (this.closed) return Promise.reject(new Error("closed"));
+    this.topics.add(topic);
+    if (!this.connected) return Promise.resolve(0);
+    return this._json("subscribe", { token: this.token, topics: [topic] }, 7000).then(() => 1);
+  }
+  _markDown() {
+    if (!this.connected) return;
+    this.connected = false; this.onState(false);
+  }
+  _reconnect() {
+    if (this.closed || !this.everConnected) return Promise.resolve();
+    if (this._reconnectPromise) return this._reconnectPromise;
+    this._reconnectPromise = (async () => {
+      let wait = 700;
+      while (!this.closed) {
+        try {
+          const data = await this._json("connect", { clientId: this.clientId, topics: Array.from(this.topics) }, 6000);
+          if (this.closed) return;
+          this.token = String(data.token || ""); this.connected = true;
+          this.onState(true);
+          for (const item of this.outbox.splice(0)) this.publishBytes(item.topic, item.bytes, item.qos).catch(() => {});
+          return;
+        } catch (_) { await delay(wait); wait = Math.min(7000, wait * 1.7); }
+      }
+    })().finally(() => { this._reconnectPromise = null; });
+    return this._reconnectPromise;
+  }
+  _pollLoop() {
+    if (this._polling) return;
+    this._polling = true;
+    (async () => {
+      while (!this.closed) {
+        if (!this.connected || !this.token) { await this._reconnect(); if (!this.connected) { await delay(400); continue; } }
+        const token = this.token;
+        try {
+          const data = await this._json("poll", { token }, 26000);
+          if (this.closed || token !== this.token) continue;
+          for (const m of data.messages || []) {
+            try { if (this.topics.has(m.topic)) this.onMessage(String(m.topic), b64ToBytes(String(m.payload || ""))); } catch (_) {}
+          }
+        } catch (_) {
+          if (this.closed) break;
+          this._markDown();
+          await this._reconnect();
+        }
+      }
+    })().finally(() => { this._polling = false; });
+  }
+  async publishBytes(topic, bytes, qos = 1) {
+    if (this.closed) throw new Error("closed");
+    if (bytes.length > MAX_WIRE_PACKET) throw new Error("packet too large");
+    if (!this.connected) {
+      if (qos > 0) { if (this.outbox.length >= 100) throw new Error("relay queue full"); this.outbox.push({ topic, bytes, qos }); }
+      return false;
+    }
+    try {
+      await this._json("publish", { token: this.token, topic, payload: bytesToB64(bytes), qos: qos ? 1 : 0 }, 8000);
+      return true;
+    } catch (err) {
+      if (this.closed) throw err;
+      this._markDown(); this._reconnect();
+      if (qos > 0) { if (this.outbox.length < 100) this.outbox.push({ topic, bytes, qos }); return true; }
+      return false;
+    }
+  }
+  close() {
+    this.closed = true; this.connected = false; this.token = ""; this.outbox = [];
+    for (const c of this._controllers) { try { c.abort(); } catch (_) {} }
+    this._controllers.clear();
+  }
+}
+
+function makeTransportLink(cand, opts) { return cand.kind === "http" ? new HttpRelayLink(opts) : new MqttLink(opts); }
+
+/* Multi-relay pool: all reachable public relays stay as hot standbys. Hosts can therefore discover
+   code-only joins on any relay, and per-peer routes move to a healthy relay without splitting a room. */
+class RelayPool {
+  constructor(opts = {}) {
+    this.onMessage = opts.onMessage || (() => {});
+    this.onState = opts.onState || (() => {});
+    this.onProgress = opts.onProgress || (() => {});
+    this.records = new Map(); this.topics = new Set(); this.outbox = [];
+    this.activeKey = ""; this.closed = false; this._first = null; this._onReady = null;
+    this._openTimer = 0; this.kind = "pool";
+    this._pinnedUrl = ""; this._standbysAwake = true;
+  }
+  get connected() { return !!this.activeKey && !!(this.records.get(this.activeKey) || {}).ready; }
+  get activeCandidate() { return this.connected ? this.records.get(this.activeKey).cand : null; }
+  get url() { const c = this.activeCandidate; return c ? c.url : ""; }
+  get activeKind() { const c = this.activeCandidate; return c ? c.kind : ""; }
+  isReady(url) { const r = this.records.get(url); return !!(r && r.ready); }
+  _progress() { this.onProgress(this.status()); }
+  open(candidates, opts = {}) {
+    if (this.closed) return Promise.reject(new Error("closed"));
+    for (const t of opts.topics || []) this.topics.add(t);
+    this._onReady = opts.onReady || null;
+    const isCancelled = opts.isCancelled || (() => false);
+    const timeoutMs = opts.timeoutMs || 14000;
+    return new Promise((resolve, reject) => {
+      this._first = { settled: false, resolve: v => { if (!this._first || this._first.settled) return; this._first.settled = true; clearTimeout(this._openTimer); resolve(v); }, reject: e => { if (!this._first || this._first.settled) return; this._first.settled = true; clearTimeout(this._openTimer); reject(e); } };
+      for (const cand of candidates) {
+        if (this.records.has(cand.url)) continue;
+        const rec = { cand, link: null, ready: false, connecting: false, ever: false, attempts: 0, error: "", timer: 0, exhausted: false, deferred: false };
+        this.records.set(cand.url, rec);
+        rec.timer = setTimeout(() => { rec.timer = 0; this._start(rec, isCancelled); }, cand.deferMs || 0);
+      }
+      this._openTimer = setTimeout(() => {
+        if (this._first && !this._first.settled) this._first.reject(new Error("No relay answered in time"));
+      }, timeoutMs);
+      this._progress();
+    });
+  }
+  endDiscovery() { this._onReady = null; }
+  keepOnly(url) {
+    const keep = this.records.get(url);
+    if (!keep || !keep.ready) return;
+    this.endDiscovery(); this._pinnedUrl = url; this._standbysAwake = false; this.activeKey = url;
+    for (const rec of this.records.values()) {
+      if (rec === keep) { rec.dormant = false; continue; }
+      clearTimeout(rec.timer); rec.timer = 0;
+      rec.dormant = true; rec.deferred = false; rec.exhausted = false; rec.attempts = 0;
+      const link = rec.link; rec.link = null; rec.ready = false; rec.connecting = false;
+      if (link) { try { link.close(); } catch (_) {} }
+    }
+    this._progress();
+  }
+  awakenStandbys() {
+    if (this.closed || this._standbysAwake) return;
+    this._standbysAwake = true;
+    for (const rec of this.records.values()) {
+      if (!rec.dormant) continue;
+      rec.dormant = false; rec.exhausted = false; rec.attempts = 0;
+      clearTimeout(rec.timer); rec.timer = 0;
+      this._start(rec, () => false);
+    }
+    this._progress();
+  }
+  _groupReady(group) { if (!group) return false; for (const r of this.records.values()) if (r.cand.group === group && r.ready) return true; return false; }
+  _wakeGroup(group) {
+    if (!group || this._groupReady(group)) return;
+    for (const r of this.records.values()) {
+      if (r.cand.group !== group || r.ready || r.connecting || r.exhausted) continue;
+      clearTimeout(r.timer); r.timer = 0; r.deferred = false;
+      this._start(r, () => false);
+    }
+  }
+  async _start(rec, isCancelled) {
+    if (this.closed || rec.ready || rec.connecting || rec.dormant && !this._standbysAwake || isCancelled()) return;
+    if (rec.cand.group && this._groupReady(rec.cand.group) && !rec.ever) { rec.deferred = true; return; }
+    rec.deferred = false; rec.connecting = true; rec.attempts++;
+    const link = makeTransportLink(rec.cand, {
+      onMessage: (topic, bytes) => { if (!this.closed && rec.link === link && rec.ready) this.onMessage(topic, bytes, rec.cand.url); },
+      onState: up => { if (!this.closed && rec.link === link) this._linkState(rec, up, isCancelled); }
+    });
+    rec.link = link;
+    this._progress();
+    try {
+      const timeout = rec.cand.timeout || (rec.cand.probe ? 2600 : 6000);
+      await link.connect(rec.cand.url, timeout);
+      for (const topic of Array.from(this.topics)) await link.subscribe(topic);
+      if (this.closed || rec.link !== link || isCancelled()) { link.close(); return; }
+      this._markReady(rec, isCancelled);
+    } catch (err) {
+      if (rec.link !== link) return;
+      rec.connecting = false; rec.ready = false; rec.error = String((err && err.message) || "failed").slice(0, 90);
+      try { link.close(); } catch (_) {}
+      rec.link = null;
+      if (this.closed || isCancelled()) return;
+      const maxFast = rec.cand.probe ? 1 : 2;
+      if (rec.attempts < maxFast) rec.timer = setTimeout(() => { rec.timer = 0; this._start(rec, isCancelled); }, 250);
+      else {
+        rec.exhausted = true;
+        this._wakeGroup(rec.cand.group);
+        this._maybeFailFirst();
+        this._scheduleBackgroundRetry(rec, isCancelled);
+      }
+      this._progress();
+    }
+  }
+  _scheduleBackgroundRetry(rec, isCancelled) {
+    if (this.closed || rec.cand.probe && !rec.ever || rec.timer || rec.ready) return;
+    // Once a room is live, keep trying unavailable standbys gently; a temporary outage need not split peers.
+    rec.timer = setTimeout(() => {
+      rec.timer = 0; rec.exhausted = false; rec.attempts = 0;
+      this._start(rec, isCancelled);
+    }, 14000 + Math.random() * 5000);
+  }
+  _maybeFailFirst() {
+    if (!this._first || this._first.settled || this.connected) return;
+    const recs = Array.from(this.records.values());
+    if (recs.length && recs.every(r => r.exhausted && !r.connecting && !r.ready)) this._first.reject(new Error("No relay reachable"));
+  }
+  _markReady(rec, isCancelled) {
+    rec.connecting = false;
+    if (rec.cand.group) {
+      const duplicate = Array.from(this.records.values()).find(r => r !== rec && r.cand.group === rec.cand.group && r.ready);
+      if (duplicate) {
+        // One connection per endpoint group is enough (HTTP/WS variants, EMQX alternate hostname).
+        rec.ready = false; rec.dormant = true; rec.ever = true; rec.error = "";
+        const link = rec.link; rec.link = null; if (link) link.close();
+        this._progress(); return;
+      }
+    }
+    rec.ready = true; rec.ever = true; rec.error = ""; rec.exhausted = false;
+    const activeChanged = !this.connected;
+    if (activeChanged) this.activeKey = rec.cand.url;
+    if (this._first && !this._first.settled) this._first.resolve(rec.cand);
+    if (this._onReady) Promise.resolve(this._onReady(rec.cand)).catch(() => {});
+    this.onState(true, { url: rec.cand.url, cand: rec.cand, activeChanged, standby: !activeChanged });
+    this._flushOutbox();
+    this._progress();
+  }
+  _linkState(rec, up, isCancelled) {
+    if (up) {
+      const wasReady = rec.ready;
+      this._markReady(rec, isCancelled);
+      if (!wasReady && rec.cand.group) { /* group dedupe happens per send */ }
+      return;
+    }
+    rec.ready = false;
+    let activeChanged = false;
+    if (this.activeKey === rec.cand.url) {
+      const next = this._readyRecords()[0];
+      this.activeKey = next ? next.cand.url : "";
+      activeChanged = true;
+    }
+    this.onState(false, { url: rec.cand.url, cand: rec.cand, activeChanged, connected: this.connected });
+    if (activeChanged && this.connected) this.onState(true, { url: this.url, cand: this.activeCandidate, activeChanged: true, switched: true });
+    this._wakeGroup(rec.cand.group);
+    if (this._pinnedUrl === rec.cand.url && !this.connected) this.awakenStandbys();
+    this._progress();
+  }
+  _readyRecords() {
+    const all = Array.from(this.records.values()).filter(r => r.ready && r.link);
+    all.sort((a, b) => (a.cand.url === this.activeKey ? -1 : b.cand.url === this.activeKey ? 1 : (a.cand.priority || 0) - (b.cand.priority || 0)));
+    const groups = new Set(), out = [];
+    for (const r of all) {
+      if (r.cand.group) { if (groups.has(r.cand.group)) continue; groups.add(r.cand.group); }
+      out.push(r);
+    }
+    return out;
+  }
+  _targets(via, fanout) {
+    const ready = this._readyRecords();
+    if (fanout || (via && !this.isReady(via))) return ready;
+    if (via) { const r = this.records.get(via); if (r && r.ready && ready.includes(r)) return [r]; }
+    const active = this.records.get(this.activeKey);
+    if (active && active.ready) return ready.includes(active) ? [active] : [];
+    return ready.slice(0, 1);
+  }
+  async publishBytes(topic, bytes, qos = 1, reuseMid = 0, via = "", fanout = false) {
+    if (this.closed) throw new Error("closed");
+    const targets = this._targets(via, fanout);
+    if (!targets.length) {
+      if (qos > 0) { if (this.outbox.length >= 100) throw new Error("relay queue full"); this.outbox.push({ topic, bytes, qos, fanout }); return true; }
+      return false;
+    }
+    const results = await Promise.allSettled(targets.map(r => r.link.publishBytes(topic, bytes, qos, reuseMid)));
+    if (results.some(x => x.status === "fulfilled")) return true;
+    if (qos > 0 && this.outbox.length < 100) { this.outbox.push({ topic, bytes, qos, fanout }); return true; }
+    throw (results[0] && results[0].reason) || new Error("publish failed");
+  }
+  publishAll(topic, bytes, qos = 1) { return this.publishBytes(topic, bytes, qos, 0, "", true); }
+  _flushOutbox() {
+    if (!this.connected || !this.outbox.length) return;
+    for (const item of this.outbox.splice(0)) this.publishBytes(item.topic, item.bytes, item.qos, 0, "", item.fanout).catch(() => {});
+  }
+  async subscribe(topic) {
+    this.topics.add(topic);
+    const ready = this._readyRecords();
+    if (!ready.length) return 0;
+    const res = await Promise.allSettled(ready.map(r => r.link.subscribe(topic)));
+    const ok = res.find(x => x.status === "fulfilled");
+    if (ok) return ok.value;
+    throw ((res[0] && res[0].reason) || new Error("subscribe failed"));
+  }
+  status() {
+    const ready = [], failed = [], pending = [];
+    for (const r of this.records.values()) {
+      const item = { url: r.cand.url, label: r.cand.label || r.cand.url, kind: r.cand.kind };
+      if (r.ready) ready.push(item);
+      else if (r.error) failed.push({ ...item, error: r.error });
+      else if (!r.dormant && !r.deferred) pending.push(item);
+    }
+    return { active: this.url, activeKind: this.activeKind, ready, failed, pending, backups: Math.max(0, this._readyRecords().length - 1), total: this.records.size };
+  }
+  close() {
+    this.closed = true; clearTimeout(this._openTimer); this._openTimer = 0; this._onReady = null;
+    if (this._first && !this._first.settled) this._first.reject(new Error("closed"));
+    for (const r of this.records.values()) { clearTimeout(r.timer); if (r.link) { try { r.link.close(); } catch (_) {} } }
+    this.records.clear(); this.outbox = []; this.activeKey = "";
+  }
+}
+
+async function probeRelayCandidate(cand, timeoutMs = 6500) {
+  const started = Date.now();
+  const topic = `gp97/probe/${randomToken(8)}`;
+  let link = null, echoTimer = 0, echoResolve = null;
+  try {
+    let echoed = false;
+    link = makeTransportLink(cand, { onMessage: () => { echoed = true; if (echoResolve) echoResolve(); } });
+    link.topics.add(topic);
+    await link.connect(cand.url, timeoutMs);
+    await link.subscribe(topic);
+    const echo = new Promise(resolve => { echoResolve = resolve; echoTimer = setTimeout(resolve, 2200); });
+    await link.publishBytes(topic, new Uint8Array([71, 80]), 1);
+    await echo;
+    clearTimeout(echoTimer);
+    return { label: cand.label || cand.url, url: cand.url, kind: cand.kind, ok: echoed, ms: Date.now() - started, error: echoed ? "" : "Connected, but message echo failed" };
+  } catch (err) {
+    return { label: cand.label || cand.url, url: cand.url, kind: cand.kind, ok: false, ms: Date.now() - started, error: String((err && err.message) || err).slice(0, 100) };
+  } finally { clearTimeout(echoTimer); if (link) link.close(); }
 }
 
 /* ------------------------------ WebRTC peer + chunk reassembly ------------------------------ */
@@ -3771,10 +4156,45 @@ function sameOriginMqttUrl() {
   if (location.protocol !== "http:" && location.protocol !== "https:") return "";
   return `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/mqtt`;
 }
+function sameOriginHttpRelayUrl() {
+  if (location.protocol !== "http:" && location.protocol !== "https:") return "";
+  return `${location.origin}/api/relay`;
+}
+function httpRelayUrlFor(wsUrl) {
+  if (!validCustomRelay(wsUrl) || PUBLIC_BROKERS.includes(wsUrl)) return "";
+  try {
+    const u = new URL(wsUrl);
+    if (u.pathname.replace(/\/+$/, "") !== "/mqtt") return "";
+    return `${u.protocol === "wss:" ? "https:" : "http:"}//${u.host}/api/relay`;
+  } catch (_) { return ""; }
+}
+function wsRelayUrlForHttp(httpUrl) {
+  try {
+    const u = new URL(httpUrl);
+    if (u.pathname.replace(/\/+$/, "") !== "/api/relay") return "";
+    return `${u.protocol === "https:" ? "wss:" : "ws:"}//${u.host}/mqtt`;
+  } catch (_) { return ""; }
+}
+function brokerLabel(url, kind = "ws") {
+  if (!url) return "relay";
+  try {
+    const u = new URL(url);
+    if ((location.protocol === "http:" || location.protocol === "https:") && u.host === location.host) return kind === "http" ? "This server · HTTP" : "This server · WebSocket";
+    if (u.hostname === "broker.emqx.io") return "EMQX";
+    if (u.hostname === "broker.hivemq.com") return "HiveMQ";
+    if (u.hostname === "broker.connectmq.com") return "ConnectMQ";
+    if (u.hostname === "broker-cn.emqx.io") return "EMQX CN";
+    return u.host;
+  } catch (_) { return "relay"; }
+}
+function isOpaqueEmbeddedPreview() {
+  try { return window !== window.top && (location.origin === "null" || ["about:", "blob:", "data:"].includes(location.protocol)); }
+  catch (_) { return ["about:", "blob:", "data:"].includes(location.protocol); }
+}
 function makeInviteUrl(code, relay = "") {
   let base = "";
   try { base = location.href.split("#")[0]; } catch (_) {}
-  const extra = relay && !PUBLIC_BROKERS.includes(relay) ? `&r=${encodeURIComponent(relay)}` : "";
+  const extra = relay && validCustomRelay(relay) ? `&r=${encodeURIComponent(relay)}` : "";
   return `${base}#room=${code}${extra}`;
 }
 
@@ -3835,6 +4255,9 @@ class OnlineRoom {
     this.code = "";
     this.relayUrl = "";
     this.customRelay = false;
+    this.relayExplicit = false;
+    this.relaySetting = "auto";
+    this.lastRelayError = "";
     this.isHost = false;
     this.peerId = "";
     this.myId = "";
@@ -3866,6 +4289,10 @@ class OnlineRoom {
     this.opId = 0;
     this.relayNoticeShown = false;
     this.unsubPagehide = null;
+    this._joinedNonce = "";
+    this._joinCache = new Map();
+    this._hbCount = 0;
+    this._lastReconnectSync = 0;
   }
 
   get active() { return this.status !== "idle"; }
@@ -3875,19 +4302,84 @@ class OnlineRoom {
   topicHost() { return `gp97/v1/${this.code}/h`; }
   topicPeer(pid) { return `gp97/v1/${this.code}/p/${pid}`; }
 
-  brokerCandidates(relaySetting) {
-    const custom = relaySetting && relaySetting !== "auto" && validCustomRelay(relaySetting) ? relaySetting : "";
-    if (custom) return [{ url: custom, custom: true, explicit: true, wait: 8000 }];
+  brokerCandidates(relaySetting = "auto", relayHint = "") {
+    const explicit = relaySetting && relaySetting !== "auto" && validCustomRelay(relaySetting) ? relaySetting : "";
+    const desc = (url, kind, extra = {}) => ({
+      url, kind, label: brokerLabel(url, kind), custom: false, explicit: false, probe: false,
+      priority: 20, timeout: kind === "http" ? 5000 : 6000, ...extra
+    });
+    const withHttpFallback = (url, extra = {}) => {
+      const group = extra.group || `custom:${url}`;
+      const out = [desc(url, "ws", { custom: true, priority: 0, group, timeout: 6500, ...extra })];
+      const http = httpRelayUrlFor(url);
+      if (http) out.push(desc(http, "http", { custom: true, priority: 1, group, deferMs: 500, timeout: 6000, ...extra, group }));
+      return out;
+    };
+    if (explicit) return withHttpFallback(explicit, { explicit: true });
+
     const list = [];
-    const same = sameOriginMqttUrl();
-    if (same) list.push({ url: same, custom: true, probe: true, wait: 2600 });
-    for (const u of PUBLIC_BROKERS) list.push({ url: u, custom: false, wait: 6500 });
-    return list;
+    const sameHttp = sameOriginHttpRelayUrl(), sameWs = sameOriginMqttUrl();
+    if (sameHttp) list.push(desc(sameHttp, "http", { custom: true, probe: true, priority: 0, group: "origin", timeout: 3500 }));
+    if (sameWs) list.push(desc(sameWs, "ws", { custom: true, probe: true, priority: 1, group: "origin", deferMs: 1000, timeout: 2800 }));
+    const publicList = Array.isArray(window.GP_PUBLIC_BROKERS) ? window.GP_PUBLIC_BROKERS.slice(0, 8) : PUBLIC_BROKERS;
+    publicList.forEach((url, i) => {
+      if (!validCustomRelay(url)) return;
+      // EMQX Global / CN currently share a cluster: alternate SNI/DNS endpoint, not a second provider.
+      const emqx = /(^|\.)emqx\.io$/i.test(new URL(url).hostname);
+      list.push(desc(url, "ws", emqx
+        ? { priority: 10 + i, group: "public:emqx", deferMs: url.includes("-cn.") ? 500 : 0 }
+        : { priority: 10 + i }));
+    });
+
+    const hint = validCustomRelay(relayHint) ? relayHint : "";
+    if (hint) {
+      const existing = list.find(c => c.url === hint);
+      if (existing) { existing.priority = -5; existing.deferMs = 0; existing.hinted = true; list.splice(list.indexOf(existing), 1); list.unshift(existing); }
+      else list.unshift(...withHttpFallback(hint, { hinted: true, priority: -5 }));
+    }
+    const seen = new Set();
+    return list.filter(c => { if (seen.has(c.url)) return false; seen.add(c.url); return true; });
+  }
+
+  _noteRelayUsed(url) {
+    if (!url || !this.mqtt || !this.mqtt.records) return;
+    const rec = this.mqtt.records.get(url);
+    if (!rec) return;
+    this.relayUrl = url;
+    this.customRelay = !!rec.cand.custom;
+  }
+
+  _inviteRelayUrl() {
+    const cand = this.mqtt && this.mqtt.activeCandidate;
+    if (cand && cand.kind === "http") return wsRelayUrlForHttp(cand.url);
+    return this.relayUrl || (cand ? cand.url : "");
   }
 
   inviteUrl() {
     if (!this.code) return "";
-    return makeInviteUrl(this.code, this.customRelay ? this.relayUrl : "");
+    return makeInviteUrl(this.code, this._inviteRelayUrl());
+  }
+
+  relayStatus() { return this.mqtt && this.mqtt.status ? this.mqtt.status() : { ready: [], failed: [], pending: [], backups: 0, total: 0 }; }
+
+  relayDisplayLabel() {
+    const st = this.relayStatus();
+    const active = st.ready.find(r => r.url === this.relayUrl) || st.ready[0];
+    const base = active ? active.label.replace(" · HTTP", " (HTTP)").replace(" · WebSocket", "") : (this.customRelay ? "custom relay" : brokerLabel(this.relayUrl));
+    return st.backups > 0 ? `${base} +${st.backups} standby${st.backups === 1 ? "" : "s"}` : base;
+  }
+
+  _relayFailureMessage(fallback, joining = false) {
+    const st = this.relayStatus();
+    const failed = st.failed || [];
+    this.lastRelayError = failed.map(f => `${f.label}: ${f.error}`).join("\n");
+    if (!st.ready.length && isOpaqueEmbeddedPreview()) {
+      return "This embedded file preview is blocking online connections. Use the Live Preview (port 8787), or download gartic-phone.html and open it in a normal browser tab. Solo and Pass & play still work here.";
+    }
+    if (!st.ready.length && failed.length) {
+      return `Could not reach any online relay (${failed.map(f => f.label.replace(/ ·.*$/, "")).join(", ")}). Check your internet/firewall, tap Test relays under Relay & privacy, or host relay-server.mjs.`;
+    }
+    return fallback;
   }
 
   transportLabel() {
@@ -3939,11 +4431,15 @@ class OnlineRoom {
   }
 
   _makeMqtt() {
-    return new MqttLink({
-      onMessage: (topic, bytes) => { this._onMqttMessage(topic, bytes).catch(() => {}); },
-      onState: up => {
+    return new RelayPool({
+      onMessage: (topic, bytes, via) => { this._onMqttMessage(topic, bytes, via).catch(() => {}); },
+      onProgress: st => { if (typeof updateOnlineRelayProgress === "function") updateOnlineRelayProgress(st); },
+      onState: (up, info = {}) => {
         if (!this.active) return;
-        if (up) this._afterMqttReconnect().catch(() => {});
+        if (up && info.activeChanged && this.room && !this.busy && Date.now() - this._lastReconnectSync > 1800) {
+          this._lastReconnectSync = Date.now();
+          this._afterMqttReconnect().catch(() => {});
+        }
         uiOnlineStatus();
       }
     });
@@ -3954,10 +4450,11 @@ class OnlineRoom {
     syncProfileNameFromDOM();
     this.leave(false);
     const op = ++this.opId;
-    this.busy = true; this.error = ""; this.status = "connecting"; this.busyLabel = "Opening an online room…";
+    this.relayExplicit = !!(relaySetting && relaySetting !== "auto");
+    this.relaySetting = this.relayExplicit ? "custom" : "auto";
+    this.busy = true; this.error = ""; this.lastRelayError = ""; this.status = "connecting"; this.busyLabel = "Opening an online room…";
     if (screen === "home") renderHome();
     const candidates = this.brokerCandidates(relaySetting);
-    let connectedUrl = "";
     try {
       const code = makeRoomCode();
       this.code = code;
@@ -3968,26 +4465,18 @@ class OnlineRoom {
       this.hostEpoch = Date.now();
       this.cipher = new RoomCipher(code);
       const mqtt = this.mqtt = this._makeMqtt();
-      await Promise.all([this.cipher.init(), (async () => {
-        for (const c of candidates) {
-          if (op !== this.opId) throw new Error("cancelled");
-          const tries = c.explicit ? 2 : 1;
-          for (let k = 0; k < tries && !connectedUrl; k++) {
-            try { await mqtt.connect(c.url, c.probe ? 3000 : 7000); connectedUrl = c.url; this.customRelay = c.custom; }
-            catch (_) { await delay(250); }
-          }
-          if (connectedUrl) break;
-        }
-        if (!connectedUrl) {
-          const host = candidates.length === 1 && candidates[0].explicit ? (() => { try { return new URL(candidates[0].url).host; } catch (_) { return "your custom relay"; } })() : "an online relay";
-          throw new Error(`Could not reach ${host}. Check your connection, or use Auto / another relay under Relay & privacy.`);
-        }
-      })()]);
-      if (op !== this.opId) { if (mqtt) mqtt.close(); return; }
-      this.relayUrl = connectedUrl;
-      try { await mqtt.subscribe(this.topicHost()); }
-      catch (err) { if (!mqtt.connected) throw err; await mqtt.subscribe(this.topicHost()); }
-      if (op !== this.opId) return;
+      await Promise.all([
+        this.cipher.init(),
+        mqtt.open(candidates, {
+          topics: [this.topicHost()], timeoutMs: this.relayExplicit ? 16000 : 12000,
+          isCancelled: () => op !== this.opId
+        })
+      ]);
+      mqtt.endDiscovery();
+      if (op !== this.opId) { mqtt.close(); return; }
+      const active = mqtt.activeCandidate;
+      this.relayUrl = mqtt.url;
+      this.customRelay = !!(active && active.custom);
       const rs = sanitizeSettingsForRoom(settings);
       Object.assign(settings, rs); saveSettings();
       const me = {
@@ -4003,14 +4492,18 @@ class OnlineRoom {
       this._attachPagehide();
       this.persistHost(true);
       uiOnlineLobby(this.room);
-      toast(`Room ${code} is live — share the code or invite link!`);
+      const backups = mqtt.status().backups;
+      toast(`Room ${code} is live${backups ? ` with ${backups} relay fallback${backups === 1 ? "" : "s"} ready` : ""} — share the code!`);
       SFX.play("send");
     } catch (err) {
       if (op !== this.opId) return;
-      const msg = err && err.message ? err.message : "Could not create the room.";
+      const raw = err && err.message ? err.message : "Could not create the room.";
+      const msg = this._relayFailureMessage(raw, false);
+      const diag = this.lastRelayError;
       this.leave(false);
-      this.error = msg;
+      this.error = msg; this.lastRelayError = diag;
       uiOnlineError(msg);
+      if (screen === "home") renderHome();
     }
   }
 
@@ -4024,95 +4517,101 @@ class OnlineRoom {
       return false;
     }
     const saved = opts.resume || null;
-    const relaySetting = opts.relay || (this.invite && this.invite.code === code && this.invite.relay) || settings.relay || "auto";
+    const requested = opts.relay !== undefined ? opts.relay : (settings.relay || "auto");
+    const explicit = requested && requested !== "auto" && validCustomRelay(requested) ? requested : "";
+    const hint = opts.relayHint || (this.invite && this.invite.code === code && this.invite.relay) || (saved && saved.relayUrl) || "";
     if (!saved) this.leave(false);
     else this._teardownLinksOnly();
     const op = ++this.opId;
-    this.busy = true; this.error = ""; this.status = "connecting";
+    this.relayExplicit = !!explicit; this.relaySetting = explicit ? "custom" : "auto";
+    this.busy = true; this.error = ""; this.lastRelayError = ""; this.status = "connecting";
     this.busyLabel = `Looking for room ${code}…`;
     this.code = code; this.isHost = false;
     this.peerId = `g_${randomToken(7)}`;
     if (screen === "home") renderHome();
     this.cipher = new RoomCipher(code);
-    const candidates = this.brokerCandidates(relaySetting);
+    // Stagger cold public discovery slightly; keepOnly() cancels pending attempts on the first welcome.
+    let coldIndex = 0;
+    const candidates = this.brokerCandidates(explicit || "auto", hint).map(c => {
+      if (c.explicit || c.hinted || c.group || c.kind === "http") return c;
+      return { ...c, deferMs: (c.deferMs || 0) + (coldIndex++ * 350) };
+    });
     const rtcPromise = createGuestOffer(this.forceRelay).catch(() => null);
-    let joined = false, lastReason = "";
     try {
       await this.cipher.init();
       const rtc = await rtcPromise;
-      for (let idx = 0; idx < candidates.length && !joined; idx++) {
-        if (op !== this.opId) { this._closeRtc(rtc); return false; }
-        const cand = candidates[idx];
-        this.busyLabel = candidates.length > 1 ? `Looking for ${code} · relay ${idx + 1}/${candidates.length}` : `Joining ${code}…`;
-        if (screen === "home") updateOnlineHomeStatus();
-        if (this.mqtt) this.mqtt.close();
-        const mqtt = this.mqtt = this._makeMqtt();
-        try {
-          const tries = cand.explicit ? 2 : 1;
-          let up = false;
-          for (let k = 0; k < tries && !up; k++) {
-            try { await mqtt.connect(cand.url, cand.probe ? 3000 : 7000); up = true; } catch (_) { await delay(250); }
-          }
-          if (!up) continue;
-          try { await mqtt.subscribe(this.topicPeer(this.peerId)); }
-          catch (_) { if (mqtt.connected) await mqtt.subscribe(this.topicPeer(this.peerId)); }
-        } catch (_) { continue; }
-        if (op !== this.opId) { this._closeRtc(rtc); return false; }
-        this.relayUrl = cand.url; this.customRelay = cand.custom;
-        const nonce = randomToken(8);
-        const joinMsg = {
-          t: "join", v: NET_VERSION, from: this.peerId, nonce, at: Date.now(),
-          name: safeDisplayName(saved && saved.name ? saved.name : profile.name),
-          avatar: safeAvatarId(saved && saved.avatar ? saved.avatar : profile.avatar),
-          sdp: rtc ? rtc.desc : null
+      if (op !== this.opId) { this._closeRtc(rtc); return false; }
+      const mqtt = this.mqtt = this._makeMqtt();
+      const nonce = randomToken(8);
+      this._joinedNonce = nonce;
+      const identity = saved || opts.freshProfile || null;
+      const joinMsg = {
+        t: "join", v: NET_VERSION, from: this.peerId, nonce, at: Date.now(),
+        name: safeDisplayName(identity && identity.name ? identity.name : profile.name),
+        avatar: safeAvatarId(identity && identity.avatar ? identity.avatar : profile.avatar),
+        sdp: rtc ? rtc.desc : null
+      };
+      if (saved && saved.playerId && saved.token) joinMsg.rejoin = { playerId: saved.playerId, token: saved.token };
+      const joinBytes = await this.cipher.sealText(JSON.stringify(joinMsg));
+      const result = await new Promise(resolve => {
+        let done = false;
+        const repeaters = new Set();
+        const finish = res => {
+          if (done) return;
+          done = true; clearTimeout(timer);
+          for (const r of repeaters) clearInterval(r);
+          repeaters.clear(); mqtt.endDiscovery();
+          if (this.joinWaiter) this.joinWaiter = null;
+          resolve(res);
         };
-        if (saved && saved.playerId && saved.token) joinMsg.rejoin = { playerId: saved.playerId, token: saved.token };
-        const result = await new Promise(resolve => {
-          let attempts = 0;
-          const send = async () => {
-            try { await this.mqtt.publishBytes(this.topicHost(), await this.cipher.sealText(JSON.stringify(joinMsg)), 1); } catch (_) {}
-          };
-          const timer = setTimeout(() => { clearInterval(rep); this.joinWaiter = null; resolve({ ok: false, reason: "timeout" }); }, cand.custom ? 3500 : 7000);
-          const rep = setInterval(() => { if (++attempts <= 2) send(); }, 1800);
-          this.joinWaiter = {
-            nonce,
-            settle: res => {
-              clearTimeout(timer); clearInterval(rep);
-              if (this.joinWaiter) this.joinWaiter = null;
-              resolve(res);
-            }
+        const sendOn = cand => {
+          if (done || op !== this.opId) return;
+          const send = () => {
+            if (done || op !== this.opId) return;
+            this.busyLabel = `Looking for ${code} · ${cand.label || brokerLabel(cand.url)}`;
+            updateOnlineHomeStatus();
+            mqtt.publishBytes(this.topicHost(), joinBytes, 1, 0, cand.url, false).catch(() => {});
           };
           send();
-        });
-        if (op !== this.opId) { this._closeRtc(rtc); return false; }
-        if (result.ok) {
-          joined = true;
-          this._setupGuestLink(rtc, result.welcome);
-          break;
-        }
-        lastReason = result.reason || "timeout";
-        if (lastReason !== "timeout") {
-          // Definitive answer from a live host (full / started / version / bad rejoin); try rejoin as fresh only when stale.
-          if (lastReason === "stale-session" && saved) {
-            if (rtc) { try { rtc.pc.close(); } catch (_) {} }
-            sessionStore.remove(ONLINE_SESSION_KEY);
-            return this.joinRoom(code, { relay: relaySetting, skipProfileSync: true });
-          }
-          break;
-        }
-        if (rtc && rtc.pc && !joined) { /* keep the same offer across relays; answer arrives once welcome lands */ }
-      }
+          let n = 0;
+          const rep = setInterval(() => { if (++n <= 4) send(); else { clearInterval(rep); repeaters.delete(rep); } }, 2100);
+          repeaters.add(rep);
+        };
+        const timer = setTimeout(() => finish({ ok: false, reason: mqtt.connected ? "timeout" : "no-relay" }), explicit ? 13000 : 14000);
+        this.joinWaiter = { nonce, settle: finish };
+        mqtt.open(candidates, {
+          topics: [this.topicPeer(this.peerId)], onReady: sendOn,
+          timeoutMs: explicit ? 15000 : 10000,
+          isCancelled: () => done || op !== this.opId
+        }).catch(err => finish({ ok: false, reason: "no-relay", error: err }));
+      });
       if (op !== this.opId) { this._closeRtc(rtc); return false; }
-      if (!joined) {
-        if (rtc) { try { rtc.pc.close(); } catch (_) {} }
+      if (result.ok) {
+        this._noteRelayUsed(result.via);
+        this._setupGuestLink(rtc, result.welcome, result.via);
+        // Guests keep one idle connection, not four: avoids public-broker per-IP/NAT connection caps.
+        // The host retains every rendezvous relay; this guest wakes its cold standbys instantly on failure.
+        mqtt.keepOnly(result.via);
+      } else {
+        this._closeRtc(rtc);
+        const reason = result.reason || "timeout";
+        if (reason === "stale-session" && saved) {
+          // A deleted/expired seat must retry as a fresh join; clear busy before re-entering joinRoom.
+          sessionStore.remove(ONLINE_SESSION_KEY);
+          this._teardownLinksOnly();
+          this.busy = false; this.status = "idle";
+          return this.joinRoom(code, { relay: explicit || "auto", relayHint: hint, skipProfileSync: true, freshProfile: { name: saved.name, avatar: saved.avatar } });
+        }
+        if (reason === "no-relay") throw new Error(this._relayFailureMessage("No relay reachable", true));
+        const readyNames = this.relayStatus().ready.map(r => r.label.replace(/ ·.*$/, ""));
         const friendly = {
           full: `Room ${code} is full (8 players max).`,
           started: `Room ${code} has already started. Ask the host to finish or return to the lobby.`,
           recap: `Room ${code} is watching its final reveal — ask the host to tap Lobby or Play again.`,
-          version: `Room ${code} uses an incompatible version — make sure everyone opens the same HTML file.`,
+          version: `Room ${code} uses an incompatible version — make sure everyone opens the updated HTML file.`,
           "bad-rejoin": `That seat in ${code} could not be verified.`,
           "bad-name": "The host could not accept that player profile."
-        }[lastReason] || `Couldn't find room ${code}. Check the code, keep the host's tab open, and make sure you use the same relay.`;
+        }[reason] || `Couldn't find room ${code}. ${readyNames.length ? `Searched ${readyNames.join(", ")}. ` : ""}Check the code, keep the host's tab open, and if they use a custom relay open their invite link or paste the same relay under Relay & privacy.`;
         throw new Error(friendly);
       }
       this.busy = false; this.busyLabel = ""; this.error = "";
@@ -4126,9 +4625,10 @@ class OnlineRoom {
     } catch (err) {
       if (op !== this.opId) return false;
       const msg = err && err.message ? err.message : "Could not join that room.";
+      const diag = this.lastRelayError;
       this._teardownLinksOnly();
       this.status = "idle"; this.busy = false; this.busyLabel = "";
-      this.error = msg;
+      this.error = msg; this.lastRelayError = diag;
       uiOnlineError(msg);
       if (screen === "home") renderHome();
       return false;
@@ -4137,10 +4637,10 @@ class OnlineRoom {
 
   _closeRtc(rtc) { if (rtc && rtc.pc) { try { rtc.pc.close(); } catch (_) {} } }
 
-  _setupGuestLink(rtc, welcome) {
+  _setupGuestLink(rtc, welcome, viaUrl = "") {
     const link = {
       pc: rtc ? rtc.pc : null, dc: rtc ? rtc.dc : null, transport: "relay",
-      chunks: new ChunkInbox(), txSeq: 0, rxSeq: 0, seen: new Set(), opened: false
+      chunks: new ChunkInbox(), txSeq: 0, rxSeq: 0, seen: new Set(), opened: false, relayUrl: viaUrl || this.relayUrl || ""
     };
     this.guestLink = link;
     this.myId = welcome.playerId;
@@ -4164,7 +4664,7 @@ class OnlineRoom {
       const downgrade = () => {
         if (this.guestLink !== link || link.transport !== "p2p") return;
         link.transport = "relay"; link.opened = false;
-        this.sendToHost({ t: "sync-request" }, true);
+        this.sendToHost({ t: "sync-request" }, true, true);
         uiOnlineStatus();
       };
       link.dc.onclose = downgrade;
@@ -4176,7 +4676,7 @@ class OnlineRoom {
   }
 
   /* ------------------------------ Messaging ------------------------------ */
-  async _onMqttMessage(topic, bytes) {
+  async _onMqttMessage(topic, bytes, viaUrl = "") {
     if (!this.active || !this.cipher || bytes.length > MAX_WIRE_PACKET) return;
     if (this.isHost) {
       if (topic !== this.topicHost()) return;
@@ -4207,14 +4707,15 @@ class OnlineRoom {
         }
       }
       if (!msg) return;
-      if (msg.t === "join") { await this._hostOnJoin(msg); return; }
+      if (msg.t === "join") { await this._hostOnJoin(msg, viaUrl); return; }
       if (!pairRec || msg.connId !== pairRec.peerId) return;
+      if (viaUrl && (msg.routeDown || !pairRec.relayUrl || !this.mqtt.isReady(pairRec.relayUrl) || !["alive", "ping"].includes(msg.t))) pairRec.relayUrl = viaUrl;
+      pairRec.lastSeen = Date.now();
       if (typeof msg.mid === "string") {
         if (pairRec.seen.has(msg.mid)) return;
         pairRec.seen.add(msg.mid);
         if (pairRec.seen.size > 256) pairRec.seen.delete(pairRec.seen.values().next().value);
       }
-      pairRec.lastSeen = Date.now();
       pairRec.lastPeerId = pairRec.peerId;
       if (!allowRate(pairRec, msg.t)) return;
       this._hostOnPeerMessage(pairRec, msg);
@@ -4245,8 +4746,12 @@ class OnlineRoom {
       if (this.joinWaiter && msg.nonce === this.joinWaiter.nonce) {
         if (msg.t === "reject") this.joinWaiter.settle({ ok: false, reason: String(msg.reason || "rejected").slice(0, 32) });
         else if (typeof msg.playerId === "string" && typeof msg.token === "string" && typeof msg.pairSecret === "string" && typeof msg.hostPeerId === "string") {
-          this.joinWaiter.settle({ ok: true, welcome: msg });
+          this.joinWaiter.settle({ ok: true, welcome: msg, via: viaUrl });
         }
+      } else if (msg.t === "welcome" && msg.nonce && msg.nonce === this._joinedNonce) {
+        // Duplicate initial welcome from another hot-standby relay; keep the first healthy route.
+        if (this.guestLink && viaUrl && (!this.guestLink.relayUrl || !this.mqtt.isReady(this.guestLink.relayUrl))) this.guestLink.relayUrl = viaUrl;
+        return;
       } else if (msg.t === "welcome" && msg.playerId === this.myId && msg.token === this.token && this.guestLink) {
         // Host reloaded (or P2P renegotiation finished) and re-accepted our seat token.
         this.hostPeerId = msg.hostPeerId; this.hostConnId = msg.hostPeerId;
@@ -4259,6 +4764,10 @@ class OnlineRoom {
       return;
     }
     if (!paired || !this.guestLink) return;
+    if (viaUrl && (msg.routeDown || !this.guestLink.relayUrl || !this.mqtt.isReady(this.guestLink.relayUrl) || !["hb", "pong"].includes(msg.t))) {
+      this.guestLink.relayUrl = viaUrl;
+      this._noteRelayUsed(viaUrl);
+    }
     if (msg.hostConnId !== this.hostConnId) {
       if ((+msg.hostEpoch || 0) > this.hostEpoch && typeof msg.hostConnId === "string") {
         this.hostEpoch = +msg.hostEpoch; this.hostConnId = msg.hostConnId; this.hostPeerId = msg.hostConnId;
@@ -4282,12 +4791,12 @@ class OnlineRoom {
     } catch (_) { return false; }
   }
 
-  async _sendMqtt(topic, obj, secret = "", qos = 1) {
+  async _sendMqtt(topic, obj, secret = "", qos = 1, via = "", fanout = false) {
     if (!this.mqtt || this.mqtt.closed) return false;
     const text = JSON.stringify(obj);
     if (text.length <= MQTT_CHUNK_CHARS) {
       const sealed = await this.cipher.sealText(text, secret);
-      await this.mqtt.publishBytes(topic, sealed, qos);
+      await this.mqtt.publishBytes(topic, sealed, qos, 0, via, fanout);
       return true;
     }
     const n = Math.ceil(text.length / MQTT_CHUNK_CHARS);
@@ -4296,29 +4805,34 @@ class OnlineRoom {
     for (let i = 0; i < n; i++) {
       const part = JSON.stringify({ t: "_chunk", id, i, n, from: obj.from, connId: obj.connId || obj.hostConnId, b: text.slice(i * MQTT_CHUNK_CHARS, (i + 1) * MQTT_CHUNK_CHARS) });
       const sealed = await this.cipher.sealText(part, secret);
-      await this.mqtt.publishBytes(topic, sealed, 1);
+      await this.mqtt.publishBytes(topic, sealed, 1, 0, via, fanout);
     }
     return true;
   }
 
-  sendToHost(obj, reliable = true) {
+  sendToHost(obj, reliable = true, fanout = false) {
     if (this.isHost || !this.guestLink || !this.active) return;
     const link = this.guestLink;
     const msg = { ...obj, v: NET_VERSION, from: this.peerId, connId: this.hostConnId, pid: this.myId, mid: randomToken(6) };
     if (!link.dc || !this._sendJsonViaDc(link.dc, JSON.stringify(msg), link.chunks)) {
-      const inner = { ...msg, connId: this.peerId };
-      this._sendMqtt(this.topicHost(), inner, this.pairSecret, reliable ? 1 : 0).catch(() => {});
+      const preferred = fanout ? "" : (link.relayUrl || "");
+      const routeDown = !!(preferred && this.mqtt && !this.mqtt.isReady(preferred));
+      const inner = { ...msg, connId: this.peerId, ...(routeDown ? { routeDown: true } : {}) };
+      this._sendMqtt(this.topicHost(), inner, this.pairSecret, reliable ? 1 : 0, preferred, fanout).catch(() => {});
     }
   }
 
-  sendToPeer(playerId, obj, reliable = true) {
+  sendToPeer(playerId, obj, reliable = true, fanout = false) {
     if (!this.isHost) return;
     const rec = this.peers.get(playerId);
     if (!rec || !rec.peerId) return;
     const base = { ...obj, v: NET_VERSION, from: this.peerId, hostConnId: this.peerId, hostEpoch: this.hostEpoch, h: Date.now(), mid: randomToken(6) };
     const send = linkRec => {
-      if (linkRec.dc && this._sendJsonViaDc(linkRec.dc, JSON.stringify(base), linkRec.chunks)) return;
-      this._sendMqtt(this.topicPeer(linkRec.peerId), base, linkRec.pairSecret, reliable ? 1 : 0).catch(() => {});
+      const preferred = fanout ? "" : (linkRec.relayUrl || "");
+      const routeDown = !!(preferred && this.mqtt && !this.mqtt.isReady(preferred));
+      const wire = routeDown ? { ...base, routeDown: true } : base;
+      if (linkRec.dc && this._sendJsonViaDc(linkRec.dc, JSON.stringify(wire), linkRec.chunks)) return;
+      this._sendMqtt(this.topicPeer(linkRec.peerId), wire, linkRec.pairSecret, reliable ? 1 : 0, preferred, fanout).catch(() => {});
     };
     send(rec);
     // Rejoin may have replaced peerId right as we sent; deliver to the new binding too.
@@ -4326,9 +4840,9 @@ class OnlineRoom {
     if (after && after !== rec && after.peerId !== rec.peerId) send(after);
   }
 
-  broadcast(obj, reliable = true) {
+  broadcast(obj, reliable = true, fanout = false) {
     if (!this.isHost || !this.room) return;
-    for (const p of this.room.players) if (!p.bot && p.id !== this.myId) this.sendToPeer(p.id, obj, reliable);
+    for (const p of this.room.players) if (!p.bot && p.id !== this.myId) this.sendToPeer(p.id, obj, reliable, fanout);
   }
 
   _unwrapGuestRaw(raw, link) {
@@ -4366,6 +4880,11 @@ class OnlineRoom {
     const wasStale = !!this._staleUi;
     this._staleUi = false;
     this._noteHostSeen(msg);
+    if (typeof msg.mid === "string") {
+      if (link.seen.has(msg.mid)) return;
+      link.seen.add(msg.mid);
+      if (link.seen.size > 512) link.seen.delete(link.seen.values().next().value);
+    }
     if (wasStale) uiOnlineStatus();
     const seenEpoch = +msg.hostEpoch || this.hostEpoch;
     if (seenEpoch > this.hostEpoch) this.hostEpoch = seenEpoch;
@@ -4503,7 +5022,7 @@ class OnlineRoom {
       };
       if (this.mqtt && this.cipher) {
         const bytes = await this.cipher.sealText(JSON.stringify(joinMsg));
-        await this.mqtt.publishBytes(this.topicHost(), bytes, 1);
+        await this.mqtt.publishAll(this.topicHost(), bytes, 1);
       }
       setTimeout(() => { this._renegBusy = false; }, 6000);
     })().catch(() => { this._renegBusy = false; });
@@ -4581,10 +5100,10 @@ class OnlineRoom {
     };
   }
 
-  async _hostOnJoin(msg) {
-    if (!this.isHost || !this.room || msg.v !== NET_VERSION) {
+  async _hostOnJoin(msg, viaUrl = "") {
+    if (!this.isHost || !this.room || !msg || msg.v !== NET_VERSION) {
       if (msg && typeof msg.from === "string" && typeof msg.nonce === "string") {
-        this._sendMqtt(this.topicPeer(msg.from), { t: "reject", v: NET_VERSION, nonce: msg.nonce, reason: "version" }).catch(() => {});
+        this._sendMqtt(this.topicPeer(msg.from), { t: "reject", v: NET_VERSION, nonce: msg.nonce, reason: "version" }, "", 1, viaUrl).catch(() => {});
       }
       return;
     }
@@ -4594,12 +5113,23 @@ class OnlineRoom {
     this._joinFloods = this._joinFloods || new Map();
     const f = this._joinFloods.get(from) || { at: now, n: 0 };
     if (now - f.at > 8000) { f.at = now; f.n = 0; }
-    if (++f.n > 5) return;
+    if (++f.n > 24) return; // Several hot-standby relays × a few retries are normal for one guest.
     this._joinFloods.set(from, f);
-    if (this._joinFloods.size > 80) {
-      for (const [k, v] of this._joinFloods) if (now - v.at > 15000) this._joinFloods.delete(k);
+    if (this._joinFloods.size > 80) for (const [k, v] of this._joinFloods) if (now - v.at > 15000) this._joinFloods.delete(k);
+
+    const cacheKey = `${from}:${nonce}`;
+    const cached = this._joinCache.get(cacheKey);
+    if (cached && now - cached.at < 30000) {
+      const existing = this.peers.get(cached.playerId);
+      if (existing && existing.peerId === from) {
+        existing.lastSeen = now;
+        if (viaUrl && (!existing.relayUrl || !this.mqtt.isReady(existing.relayUrl))) existing.relayUrl = viaUrl;
+        await this._sendMqtt(this.topicPeer(from), cached.welcome, "", 1, viaUrl).catch(() => {});
+        if (this.room.phase !== "lobby") this._sendSnapshotTo(existing, true);
+        return;
+      }
     }
-    const reject = reason => this._sendMqtt(this.topicPeer(from), { t: "reject", v: NET_VERSION, nonce, reason }).catch(() => {});
+    const reject = reason => this._sendMqtt(this.topicPeer(from), { t: "reject", v: NET_VERSION, nonce, reason }, "", 1, viaUrl).catch(() => {});
 
     let player = null, rec = null, isRejoin = false;
     if (msg.rejoin && typeof msg.rejoin.playerId === "string" && typeof msg.rejoin.token === "string") {
@@ -4619,8 +5149,8 @@ class OnlineRoom {
       player = { id, name, avatar, bot: false, joinOrder: this.room.players.length, connected: true, transport: "relay" };
       rec = {
         playerId: id, peerId: from, lastPeerId: from, token: randomToken(16), pairSecret: randomToken(16),
-        pc: null, dc: null, transport: "relay", connected: true, lastSeen: now,
-        chunks: new ChunkInbox(), seen: new Set(), rate: null
+        pc: null, dc: null, transport: "relay", connected: true, lastSeen: now, relayUrl: viaUrl || "",
+        chunks: new ChunkInbox(), seen: new Set(), rate: null, negotiating: nonce
       };
       this.room.players.push(player);
       this.peers.set(id, rec);
@@ -4628,42 +5158,18 @@ class OnlineRoom {
 
     if (isRejoin) {
       if (rec.pc) { try { rec.pc.close(); } catch (_) {} }
-      rec.lastPeerId = from;
-      rec.peerId = from;
+      rec.lastPeerId = from; rec.peerId = from;
       rec.pc = null; rec.dc = null; rec.opened = false;
       rec.transport = "relay"; rec.connected = true; rec.lastSeen = now;
+      rec.relayUrl = viaUrl || rec.relayUrl || ""; rec.negotiating = nonce;
       rec.chunks = new ChunkInbox(); rec.seen = new Set();
       this._clearAwayTimer(player.id);
       if (player.name !== msg.name || player.avatar !== safeAvatarId(msg.avatar)) {
-        // Keep the seat's established identity on mid-game rejoin; lobby rejoins may refresh it.
         if (this.room.phase === "lobby") {
           player.name = dedupeRoomName(msg.name, this.room.players, player.id);
           player.avatar = safeAvatarId(msg.avatar);
         }
       }
-    }
-
-    const offer = validSdp(msg.sdp);
-    let pc = null;
-    if (offer && !this.forceRelay && typeof RTCPeerConnection !== "undefined") {
-      try {
-        pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] });
-        const channelPromise = new Promise(resolve => {
-          const t = setTimeout(() => resolve(null), 5000);
-          pc.ondatachannel = ev => { clearTimeout(t); resolve(ev.channel || null); };
-        });
-        const answer = await createHostAnswer(pc, offer);
-        if (this.peers.get(player.id) !== rec || rec.peerId !== from) { try { pc.close(); } catch (_) {} return; }
-        channelPromise.then(dc => {
-          if (this.peers.get(player.id) !== rec || rec.peerId !== from || !dc) return;
-          this._bindHostLink(rec, pc, dc);
-          if (dc.readyState === "open") dc.onopen();
-        });
-        if (answer) {
-          rec.pc = pc;
-          this.sendToPeer(player.id, { t: "rtc-answer", sdp: answer }, true);
-        }
-      } catch (_) { if (pc) { try { pc.close(); } catch (_) {} } }
     }
 
     this.room.rev++;
@@ -4674,13 +5180,36 @@ class OnlineRoom {
       phase: this.room.phase,
       snapshot: this.room.phase === "lobby" ? this._snapshotFor(player.id) : null
     };
-    await this._sendMqtt(this.topicPeer(from), welcome, "", 1).catch(() => {});
-    if (this.room.phase !== "lobby") this._sendSnapshotTo(rec);
+    this._joinCache.set(cacheKey, { at: now, playerId: player.id, welcome });
+    if (this._joinCache.size > 48) for (const [k, v] of this._joinCache) if (now - v.at > 30000 || this._joinCache.size > 48) this._joinCache.delete(k);
+
+    // Welcome goes out immediately; ICE gathering continues afterward in parallel with lobby setup.
+    await this._sendMqtt(this.topicPeer(from), welcome, "", 1, viaUrl).catch(() => {});
+    if (this.room.phase !== "lobby") this._sendSnapshotTo(rec, true);
     this._broadcastLobbyIfLobby();
     this.persistHost(true);
     if (!isRejoin) { toast(`${player.name} joined the room!`); SFX.play("reveal"); }
     else if (screen === "game" || screen === "recap") toast(`${player.name} reconnected.`);
     uiOnlineStatus();
+
+    const offer = validSdp(msg.sdp);
+    if (!offer || this.forceRelay || typeof RTCPeerConnection === "undefined") return;
+    let pc = null;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"] }] });
+      const channelPromise = new Promise(resolve => {
+        const t = setTimeout(() => resolve(null), 5000);
+        pc.ondatachannel = ev => { clearTimeout(t); resolve(ev.channel || null); };
+      });
+      const answer = await createHostAnswer(pc, offer);
+      if (this.peers.get(player.id) !== rec || rec.peerId !== from || rec.negotiating !== nonce) { try { pc.close(); } catch (_) {} return; }
+      channelPromise.then(dc => {
+        if (this.peers.get(player.id) !== rec || rec.peerId !== from || rec.negotiating !== nonce || !dc) return;
+        this._bindHostLink(rec, pc, dc);
+        if (dc.readyState === "open") dc.onopen();
+      });
+      if (answer) { rec.pc = pc; this.sendToPeer(player.id, { t: "rtc-answer", sdp: answer }, true); }
+    } catch (_) { if (pc) { try { pc.close(); } catch (_) {} } }
   }
 
   _markPeerPresence(rec, connected, bump = true) {
@@ -4730,9 +5259,9 @@ class OnlineRoom {
     return { room: pub, view: this._viewFor(playerId) };
   }
 
-  _sendSnapshotTo(rec) {
+  _sendSnapshotTo(rec, fanout = false) {
     if (!rec || !rec.pairSecret) return;
-    this.sendToPeer(rec.playerId, { t: "sync", snapshot: this._snapshotFor(rec.playerId) }, true);
+    this.sendToPeer(rec.playerId, { t: "sync", snapshot: this._snapshotFor(rec.playerId) }, true, fanout);
   }
 
   _hostOnPeerMessage(rec, msg) {
@@ -5270,18 +5799,19 @@ class OnlineRoom {
     const key = `${r}`;
     const old = this.pendingAcks.get(key);
     if (old) clearTimeout(old.timer);
-    const sendOnce = () => {
+    const sendOnce = (fanout = false) => {
       if (!game || game.round !== r || game.submitAcked || !this.active || this.isHost) return;
-      this.sendToHost(payload, true);
+      this.sendToHost(payload, true, fanout);
     };
-    sendOnce();
+    sendOnce(false);
     const rec = {
       resolve: () => {},
       timer: setTimeout(() => {
         if (!game || game.round !== r || game.submitAcked) return;
-        sendOnce();
+        if (this.mqtt && this.mqtt.awakenStandbys) this.mqtt.awakenStandbys();
+        sendOnce(true);
         rec.timer = setTimeout(() => {
-          if (game && game.round === r && !game.submitAcked) { sendOnce(); updateOnlineWaitingNote(); }
+          if (game && game.round === r && !game.submitAcked) { sendOnce(true); updateOnlineWaitingNote(); }
         }, 2200);
       }, 1400)
     };
@@ -5333,13 +5863,25 @@ class OnlineRoom {
     this.hbTimer = setInterval(() => {
       if (!this.isHost || !this.active) return;
       const r = this.room;
+      const fanout = (++this._hbCount % 4) === 0;
       this.broadcast({
         t: "hb", rev: r.rev, phase: r.phase, round: r.round,
         doneIds: r.doneIds, deadlineAt: r.deadlineAt, pausedRemaining: r.pausedRemaining
-      }, false);
+      }, false, fanout);
     }, 3000);
     this.aliveTimer = setInterval(() => {
       if (this.isHost || !this.active) return;
+      const silentMs = Date.now() - this.lastHostSeen;
+      if (silentMs > 6500) {
+        // A socket/DataChannel can look open while a NAT or broker silently drops it. Fall back before stale UI.
+        const gl = this.guestLink;
+        if (gl && gl.transport === "p2p") {
+          gl.transport = "relay"; gl.opened = false;
+          try { if (gl.dc) gl.dc.close(); } catch (_) {}
+        }
+        if (this.mqtt && this.mqtt.awakenStandbys) this.mqtt.awakenStandbys();
+        this.sendToHost({ t: "sync-request" }, true, true);
+      }
       this.sendToHost({ t: "alive", transport: this.guestLink ? this.guestLink.transport : "relay" }, false);
       this.sendToHost({ t: "ping", c: Date.now() }, false);
       if (this.isHostStale() && !this._staleUi) { this._staleUi = true; uiOnlineStatus(); }
@@ -5376,24 +5918,20 @@ class OnlineRoom {
   }
 
   async _afterMqttReconnect() {
-    if (!this.active) return;
+    if (!this.active || !this.room || !this.mqtt || !this.mqtt.connected) return;
     if (this.isHost) {
-      await this.mqtt.subscribe(this.topicHost()).catch(() => {});
       this._broadcastLobbyIfLobby();
-      if (this.room && this.room.phase === "playing") {
-        for (const rec of this.peers.values()) this._sendSnapshotTo(rec);
-      }
+      if (this.room.phase === "playing") for (const rec of this.peers.values()) this._sendSnapshotTo(rec);
+      else if (this.room.phase === "recap" && this.lastRecapWire) this.broadcast({ t: "game-over", room: this._publicRoom(), recap: this.lastRecapWire }, true);
     } else {
-      await this.mqtt.subscribe(this.topicPeer(this.peerId)).catch(() => {});
-      this.sendToHost({ t: "sync-request" }, true);
+      this.sendToHost({ t: "sync-request" }, true, true);
       if (Date.now() - this.lastHostSeen > 8000 && this.myId && this.token) {
-        // If the host restarted while we were disconnected, re-handshake with our seat token.
         const joinMsg = {
           t: "join", v: NET_VERSION, from: this.peerId, nonce: randomToken(8), at: Date.now(),
           name: safeDisplayName(profile.name), avatar: safeAvatarId(profile.avatar),
           sdp: null, rejoin: { playerId: this.myId, token: this.token }
         };
-        this.mqtt.publishBytes(this.topicHost(), await this.cipher.sealText(JSON.stringify(joinMsg)), 1).catch(() => {});
+        this.mqtt.publishAll(this.topicHost(), await this.cipher.sealText(JSON.stringify(joinMsg)), 1).catch(() => {});
       }
     }
     uiOnlineStatus();
@@ -5422,10 +5960,11 @@ class OnlineRoom {
     return {
       hostDraft: hg ? this._captureHostOwnDraft(hg) : null,
       kind: "host", savedAt: Date.now(), code: this.code, relayUrl: this.relayUrl, customRelay: this.customRelay,
+      relayExplicit: this.relayExplicit, relaySetting: this.relaySetting,
       myId: this.myId, hostSecret: this.hostSecret, hostEpoch: this.hostEpoch,
       name: safeDisplayName(profile.name), avatar: safeAvatarId(profile.avatar),
       room: this._publicRoom(),
-      peers: Array.from(this.peers.values()).map(r => ({ playerId: r.playerId, peerId: r.lastPeerId || r.peerId || "", token: r.token, pairSecret: r.pairSecret })),
+      peers: Array.from(this.peers.values()).map(r => ({ playerId: r.playerId, peerId: r.lastPeerId || r.peerId || "", token: r.token, pairSecret: r.pairSecret, relayUrl: r.relayUrl || "" })),
       hostGame: hg ? {
         id: hg.id, date: hg.date, totalRounds: hg.totalRounds, timerSec: hg.timerSec, vibe: hg.vibe, pack: hg.pack,
         round: hg.round,
@@ -5458,6 +5997,7 @@ class OnlineRoom {
       const me = this.room && this.room.players.find(p => p.id === this.myId);
       sessionStore.set(ONLINE_SESSION_KEY, {
         kind: "guest", savedAt: Date.now(), code: this.code, relayUrl: this.relayUrl, customRelay: this.customRelay,
+        relayExplicit: this.relayExplicit, relaySetting: this.relaySetting,
         peerId: this.peerId, playerId: this.myId, token: this.token,
         name: me ? me.name : safeDisplayName(profile.name), avatar: me ? me.avatar : safeAvatarId(profile.avatar)
       });
@@ -5483,7 +6023,7 @@ class OnlineRoom {
     if (s.kind === "host") { this.resumeHost(s).catch(() => {}); return true; }
     if (s.kind === "guest") {
       settings.mode = "online";
-      this.joinRoom(s.code, { resume: s, relay: s.customRelay ? s.relayUrl : "auto", skipProfileSync: true }).catch(() => {});
+      this.joinRoom(s.code, { resume: s, relay: s.relayExplicit ? s.relayUrl : "auto", relayHint: s.relayUrl || "", skipProfileSync: true }).catch(() => {});
       return true;
     }
     return false;
@@ -5500,21 +6040,22 @@ class OnlineRoom {
     this.myId = s.myId;
     this.hostSecret = s.hostSecret || randomToken(18);
     this.hostEpoch = Math.max(Date.now(), (+s.hostEpoch || 0) + 1);
+    this.relayExplicit = s.relayExplicit != null ? !!s.relayExplicit : !!(s.customRelay && !PUBLIC_BROKERS.includes(s.relayUrl));
+    this.relaySetting = this.relayExplicit ? "custom" : "auto";
     this.customRelay = !!s.customRelay;
     if (screen === "home") { settings.mode = "online"; renderHome(); }
     try {
       this.cipher = new RoomCipher(this.code);
-      this.mqtt = this._makeMqtt();
-      const candidates = this.customRelay && validCustomRelay(s.relayUrl) ? [s.relayUrl] : this.brokerCandidates("auto").map(c => c.url);
-      let url = "";
-      for (const u of candidates) {
-        try { await this.mqtt.connect(u, 4500); url = u; break; } catch (_) {}
-      }
-      if (!url) throw new Error("Could not reconnect to the room relay.");
-      if (op !== this.opId) { if (this.mqtt) this.mqtt.close(); return; }
-      this.relayUrl = url;
-      await Promise.all([this.cipher.init(), this.mqtt.subscribe(this.topicHost())]);
-      if (op !== this.opId) return;
+      const mqtt = this.mqtt = this._makeMqtt();
+      const candidates = this.brokerCandidates(this.relayExplicit ? s.relayUrl : "auto", s.relayUrl || "");
+      await Promise.all([
+        this.cipher.init(),
+        mqtt.open(candidates, { topics: [this.topicHost()], timeoutMs: this.relayExplicit ? 16000 : 12000, isCancelled: () => op !== this.opId })
+      ]);
+      mqtt.endDiscovery();
+      if (op !== this.opId) { mqtt.close(); return; }
+      this.relayUrl = mqtt.url;
+      this.customRelay = !!(mqtt.activeCandidate && mqtt.activeCandidate.custom);
       const savedRoom = s.room;
       this.room = {
         code: this.code, phase: ["lobby", "playing", "recap"].includes(savedRoom.phase) ? savedRoom.phase : "lobby",
@@ -5537,7 +6078,8 @@ class OnlineRoom {
         this.peers.set(pr.playerId, {
           playerId: pr.playerId, peerId: lastPid, lastPeerId: lastPid, token: String(pr.token || ""), pairSecret: String(pr.pairSecret || ""),
           pc: null, dc: null, transport: "relay", connected: false, lastSeen: 0,
-          chunks: new ChunkInbox(), seen: new Set(), rate: null
+          relayUrl: typeof pr.relayUrl === "string" ? pr.relayUrl.slice(0, 220) : "",
+          chunks: new ChunkInbox(), seen: new Set(), rate: null, negotiating: ""
         });
       }
       this.lastRecapWire = s.lastRecapWire || null;
@@ -5660,7 +6202,7 @@ class OnlineRoom {
             if (rec.dc && this._sendJsonViaDc(rec.dc, JSON.stringify(msg), rec.chunks)) continue;
             if (mqtt && rec.peerId) {
               const topic = this.topicPeer(rec.peerId), secret = rec.pairSecret;
-              pending.push((async () => { await mqtt.publishBytes(topic, await cipher.sealText(JSON.stringify(msg), secret), 1); })().catch(() => {}));
+              pending.push((async () => { await mqtt.publishBytes(topic, await cipher.sealText(JSON.stringify(msg), secret), 1, 0, "", true); })().catch(() => {}));
             }
           }
         } else if (!this.isHost && this.myId) {
@@ -5668,7 +6210,7 @@ class OnlineRoom {
           const link = this.guestLink;
           if (!(link && link.dc && this._sendJsonViaDc(link.dc, JSON.stringify({ ...msg, connId: this.hostConnId }), link.chunks)) && mqtt) {
             const topic = this.topicHost(), secret = this.pairSecret;
-            pending.push((async () => { await mqtt.publishBytes(topic, await cipher.sealText(JSON.stringify(msg), secret), 1); })().catch(() => {}));
+            pending.push((async () => { await mqtt.publishBytes(topic, await cipher.sealText(JSON.stringify(msg), secret), 1, 0, "", true); })().catch(() => {}));
           }
         }
       } catch (_) {}
@@ -5749,6 +6291,8 @@ let logoMarkup = "";
 let online = new OnlineRoom();
 let joinCodeDraft = online.invite ? online.invite.code : "";
 let relayAdvancedOpen = !!(settings.relay && settings.relay !== "auto") || !!(online.invite && online.invite.relay);
+let relayTestState = null;
+let relayTestRun = 0;
 let onlineRecapToken = 0;
 let profileSyncDebounce = 0;
 const screenEl = document.getElementById("screen");
@@ -5946,7 +6490,7 @@ function renderHome() {
           </div>
         </div>` : ""}
         <div class="offline-note ${isOnline ? "online-note" : ""}">${icon(isOnline ? "globe" : "info")}<span>${isOnline
-          ? "Online rooms connect browsers directly over WebRTC with encrypted MQTT signaling and automatic relay fallback. Solo &amp; pass-and-play never use the network."
+          ? "Online rooms try direct WebRTC plus four public relay endpoints (three providers), a same-origin relay, and HTTP polling—with automatic failover if one drops. Solo &amp; pass-and-play never use the network."
           : isSolo
             ? "Solo bots draw from prompt keywords and react to colours, shapes and detail in your art — entirely offline."
             : "A private handoff screen hides each turn until the next player taps to reveal it. Runs entirely offline."}</span></div>
@@ -5954,19 +6498,31 @@ function renderHome() {
     </div>`;
 }
 
+function relayTestHTML() {
+  if (!relayTestState) return "";
+  const rows = relayTestState.results.map(r => {
+    const status = r.pending ? `<span class="muted">Testing…</span>` : r.ok ? `<span style="color:var(--green,#6ee7b7)">✓ Echo ${r.ms}ms</span>` : `<span style="color:#fda4af">✕ ${esc(r.error)}</span>`;
+    return `<div class="spread" style="padding:5px 0;border-top:1px solid rgba(255,255,255,.06)"><span>${esc(r.label)} <span class="muted">· ${r.kind === "http" ? "HTTP" : "WebSocket"}</span></span><span class="tiny">${status}</span></div>`;
+  }).join("");
+  const ok = relayTestState.results.filter(r => r.ok).length;
+  return `<div style="margin-top:9px">${rows}<p class="tiny muted" style="margin:8px 0 0">${relayTestState.running ? "Testing connect + subscribe + encrypted-style message echo…" : ok ? `${ok} relay${ok === 1 ? " is" : "s are"} reachable. Auto keeps reachable relays as hot standbys.` : isOpaqueEmbeddedPreview() ? "No relay responded. Arena's built-in file viewer blocks networking—use Live Preview (8787) or open the downloaded HTML directly." : "No relay responded. Check your connection/firewall or self-host relay-server.mjs."}</p></div>`;
+}
+
 function onlineHomePanelHTML() {
   const inv = online.invite;
   const saved = online.savedNotice;
   const custom = settings.relay && settings.relay !== "auto" ? settings.relay : "";
   return `<div class="online-home" id="onlineHomePanel">
-    ${inv ? `<div class="invite-callout">${icon("send")}<div class="grow"><strong>You're invited to room ${esc(inv.code)}</strong><div class="tiny muted">Check your display name, then tap Join room.${inv.relay ? " Invite includes its custom relay." : ""}</div></div></div>` : ""}
+    ${isOpaqueEmbeddedPreview() ? `<div class="online-preview-note">${icon("info")}<span><strong>Using an embedded preview?</strong> Arena's file viewer blocks internet access. Online play needs the <strong>Live Preview (port 8787)</strong> or the downloaded HTML opened in a normal browser tab. You can still try below or test relays.</span></div>` : ""}
+    ${inv ? `<div class="invite-callout">${icon("send")}<div class="grow"><strong>You're invited to room ${esc(inv.code)}</strong><div class="tiny muted">Check your display name, then tap Join room.${inv.relay ? ` Preferred relay: ${esc(brokerLabel(inv.relay))} (other fallbacks stay on).` : " Auto will search all fallback relays."}</div></div></div>` : ""}
     ${saved ? `<div class="invite-callout resume-callout">${icon("refresh")}<div class="grow"><strong>Rejoin room ${esc(saved.code)}?</strong><div class="tiny muted">${saved.kind === "host" ? "Resume hosting your saved room" : `Continue as ${esc(saved.name || "your player")}`} from this tab.</div></div>
       <button class="btn btn-sm btn-purple" type="button" data-action="resume-saved-online">Rejoin</button>
       <button class="icon-btn" style="width:32px;height:32px" type="button" data-action="dismiss-saved-online" aria-label="Dismiss saved room">${icon("close")}</button></div>` : ""}
-    ${online.error ? `<div class="online-error" id="onlineError" role="alert">${icon("info")}<span>${esc(online.error)}</span></div>` : ""}
+    ${online.error ? `<div class="online-error" id="onlineError" role="alert">${icon("info")}<div class="grow"><span>${esc(online.error)}</span>${online.lastRelayError ? `<details class="tiny" style="margin-top:6px"><summary>Relay diagnostics</summary><pre style="white-space:pre-wrap;margin:5px 0 0">${esc(online.lastRelayError)}</pre></details>` : ""}</div></div>` : ""}
     ${online.busy ? `<div class="subpanel online-connecting" id="onlineConnecting">
       <div class="waiting-line" style="margin:2px 0 8px;justify-content:flex-start"><span class="dot-flashing" aria-hidden="true"></span><strong id="onlineBusyLabel">${esc(online.busyLabel || "Connecting…")}</strong></div>
-      <div class="spread"><span class="tiny muted">Negotiating an encrypted connection…</span><button class="btn btn-sm btn-ghost" type="button" data-action="cancel-online">Cancel</button></div>
+      <div class="tiny muted" id="onlineRelayDetail" style="margin-bottom:8px">Checking all available relays in parallel…</div>
+      <div class="spread"><span class="tiny muted">First healthy relay connects; the rest become hot standbys.</span><button class="btn btn-sm btn-ghost" type="button" data-action="cancel-online">Cancel</button></div>
     </div>` : `
     <div class="online-choice-grid field-group">
       <div class="subpanel online-choice">
@@ -5980,7 +6536,7 @@ function onlineHomePanelHTML() {
           <input class="text-input code-input" id="joinCodeInput" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="6" placeholder="K7M2QX" value="${esc(joinCodeDraft)}" aria-label="6-character room code">
           <button class="btn btn-purple" id="joinOnlineBtn" type="button" data-action="join-online">Join</button>
         </div>
-        <p class="tiny muted" style="margin:7px 0 0">2–8 players · each on their own device</p>
+        <p class="tiny muted" style="margin:7px 0 0">2–8 players · each on their own device · paste a code or invite link</p>
       </div>
     </div>`}
     <div class="relay-advanced">
@@ -5988,10 +6544,47 @@ function onlineHomePanelHTML() {
       ${relayAdvancedOpen ? `<div class="subpanel" style="margin-top:8px;padding:11px 12px">
         <label class="field-label" for="relayInput">Custom MQTT-over-WebSocket relay (optional)</label>
         <input class="text-input" id="relayInput" type="url" spellcheck="false" placeholder="auto · or wss://your-host/mqtt" value="${esc(custom)}">
-        <p class="tiny muted" style="margin:7px 0 0"><strong>Auto</strong> tries this server's <code>/mqtt</code> (when hosted with <code>relay-server.mjs</code>), then public EMQX / HiveMQ brokers. Room packets use AES-GCM (with per-player pairwise keys after joining) wherever Web Crypto is available — HTTPS, localhost &amp; <code>file://</code>. P2P DataChannels always use DTLS.</p>
+        <div class="row wrap" style="margin-top:9px;gap:7px"><button class="btn btn-sm btn-ghost" type="button" data-action="test-online-relays">${icon("globe")} ${relayTestState && relayTestState.running ? "Testing…" : "Test relays"}</button><span class="tiny muted">Checks real connect + subscribe + echo.</span></div>
+        <div id="relayTestResults">${relayTestHTML()}</div>
+        <p class="tiny muted" style="margin:9px 0 0"><strong>Auto</strong> races this server's HTTP/WebSocket relay (when hosted with <code>relay-server.mjs</code>) plus <strong>EMQX (primary + alternate hostname), HiveMQ and ConnectMQ</strong>—four endpoints across three providers. Reachable provider routes stay as hot standbys, and players using different relays can still share one room code. Room packets use AES-GCM with per-player pairwise keys wherever Web Crypto is available; P2P DataChannels use DTLS.</p>
       </div>` : ""}
     </div>
   </div>`;
+}
+
+function updateOnlineRelayProgress(st) {
+  const el = document.getElementById("onlineRelayDetail");
+  if (!el || !st) return;
+  const names = list => list.map(x => x.label.replace(/ ·.*$/, "")).join(", ");
+  el.textContent = st.ready.length
+    ? `Ready: ${names(st.ready)}${st.pending.length ? ` · still checking ${st.pending.length} fallback${st.pending.length === 1 ? "" : "s"}…` : ""}`
+    : `Trying ${names([...st.pending, ...st.failed]) || "configured relays"}…`;
+}
+
+async function runOnlineRelayTest() {
+  const relay = homeRelayValue();
+  if (relay === null) return;
+  syncProfileNameFromDOM();
+  const codeInput = document.getElementById("joinCodeInput");
+  if (codeInput) joinCodeDraft = codeInput.value.toUpperCase();
+  const hint = online.invite && online.invite.relay || "";
+  const candidates = online.brokerCandidates(relay, hint);
+  const run = ++relayTestRun;
+  relayAdvancedOpen = true;
+  relayTestState = { running: true, results: candidates.map(c => ({ label: c.label, kind: c.kind, pending: true })) };
+  renderHome();
+  const paint = () => { const el = document.getElementById("relayTestResults"); if (el && run === relayTestRun) el.innerHTML = relayTestHTML(); };
+  await Promise.all(candidates.map(async (c, i) => {
+    const r = await probeRelayCandidate(c, 6500);
+    if (run !== relayTestRun) return;
+    relayTestState.results[i] = { ...r, pending: false };
+    paint();
+  }));
+  if (run !== relayTestRun) return;
+  relayTestState.running = false;
+  paint();
+  const btn = document.querySelector("[data-action='test-online-relays']");
+  if (btn) btn.innerHTML = `${icon("globe")} Test again`;
 }
 
 function updateOnlineHomeStatus() {
@@ -6279,14 +6872,15 @@ function renderOnlineLobby() {
         <div style="font-weight:900;margin-bottom:3px">${isHost ? "Invite your crew" : "You're in! Invite more doodlers"}</div>
         <p class="tiny muted" style="margin:0 0 9px">${isHttp
           ? "Share the link or the 6-character code. Friends can join from any browser."
-          : `Friends open this HTML file, choose <strong>Online</strong>, and enter <strong>${esc(room.code)}</strong>.${online.customRelay ? " This room uses a custom relay — share the invite link or relay URL too." : ""}`}</p>
+          : `Friends open this HTML file, choose <strong>Online</strong>, and enter <strong>${esc(room.code)}</strong>.${online.relayExplicit ? " This room uses a custom relay — share the invite link or relay URL too." : " Leave Relay on Auto; the host advertises this room on every reachable fallback."}`}</p>
         <div class="row wrap" style="gap:7px">
           <button class="btn btn-sm btn-purple" type="button" data-action="copy-invite">${icon("link")} Copy invite link</button>
           <button class="btn btn-sm btn-ghost" type="button" data-action="copy-code">${icon("copy")} Copy code</button>
-          <span class="tiny muted">Relay: ${esc(online.customRelay ? (sameOriginMqttUrl() === online.relayUrl ? "this server" : "custom") : online.relayUrl.includes("emqx") ? "EMQX (public)" : online.relayUrl.includes("hivemq") ? "HiveMQ (public)" : "public")}</span>
+          <span class="tiny muted" data-relay-label>Relay: ${esc(online.relayDisplayLabel())}</span>
           ${online.cipher && !online.cipher.encrypted ? `<span class="tiny" style="color:var(--amber-hi)">Web Crypto unavailable here: relay packets aren't AES-encrypted (P2P still uses DTLS).</span>` : ""}
         </div>
       </div>
+      ${location.hostname.endsWith(".e2b.app") ? `<p class="tiny" style="margin:10px 0 0;color:var(--amber-hi)">Arena preview URLs can be private to your session. For friends on other devices, send them the HTML file + room code${online.relayExplicit ? " (private custom relays also need a publicly reachable URL)" : "; Auto also uses the public fallback relays"}.</p>` : ""}
     </section>
 
     <section class="panel panel-pad" style="margin-top:14px">
@@ -7231,7 +7825,11 @@ async function applyOnlineGameOver(wire) {
 
 function uiOnlineStatus() {
   renderTopbar();
-  if (screen === "lobby" && lobby && lobby.online) refreshOnlineLobbyPresence();
+  if (screen === "lobby" && lobby && lobby.online) {
+    refreshOnlineLobbyPresence();
+    const rl = document.querySelector("[data-relay-label]");
+    if (rl) rl.textContent = `Relay: ${online.relayDisplayLabel()}`;
+  }
   if (screen === "game" && game && game.online) {
     updateRosterStrip();
     refreshOnlineAlert();
@@ -7619,7 +8217,7 @@ function openAboutModal() {
       <div class="subpanel small">
         <p style="margin-top:0"><strong>Based on:</strong> <a href="https://github.com/ReginaSchrattmaier97/GarticPhone" target="_blank" rel="noopener noreferrer">ReginaSchrattmaier97/GarticPhone</a>, an Angular 11 + Firebase project by <strong>Julia Hainz</strong> and <strong>Regina Schrattmaier</strong> (2021).</p>
         <p>This single-file adaptation keeps the core alternating text/drawing loop, purple-and-amber Material palette, five starter ink colours, three-dot lobby animation, circular 30-second timer, result reveal concept, logo and character avatars. Angular, NGXS, Material, Tailwind, accounts and Firebase were replaced with dependency-free HTML, CSS and Canvas JavaScript so Solo and Pass &amp; play work completely offline.</p>
-        <p style="margin-bottom:0"><strong>Online rooms:</strong> The original's Firebase config is private, so this edition adds its own transport: browsers exchange AES-GCM-encrypted MQTT-over-WebSocket signaling (public EMQX / HiveMQ brokers by default, same-origin <code>/mqtt</code> when hosted with the optional <code>relay-server.mjs</code>, or your own <code>wss://</code> broker under Online → Relay &amp; privacy), then upgrade gameplay to direct DTLS-encrypted <strong>WebRTC peer-to-peer</strong> links with the host. If P2P is blocked, the encrypted relay path takes over with per-player pairwise keys. Drawings travel as validated canvas actions and render locally. Public brokers are best-effort; self-host the relay for private rooms. Unofficial fan/student-project adaptation; not affiliated with Gartic.</p>
+        <p style="margin-bottom:0"><strong>Online rooms &amp; fallbacks:</strong> The original's Firebase config is private, so this edition uses its own host-authoritative transport. <strong>Auto</strong> races same-origin HTTP polling + WebSocket (with <code>relay-server.mjs</code>) and four public MQTT-over-WSS endpoints across EMQX, HiveMQ and ConnectMQ, then upgrades gameplay to direct DTLS-encrypted <strong>WebRTC P2P</strong>. The host listens on every reachable provider, so code-only joins work even when players prefer different relays; if P2P or a relay drops, encrypted relay traffic switches to a fallback with per-player pairwise AES-GCM keys. Use <strong>Online → Relay &amp; privacy → Test relays</strong> for a live connect/subscribe/echo diagnosis. Arena's built-in file viewer blocks networking—use Live Preview or open the downloaded/hosted HTML in a normal tab. Public brokers are best-effort; self-host for controlled private rooms. Drawings travel only as validated canvas actions. Unofficial adaptation; not affiliated with Gartic.</p>
       </div>
       <div>
         <h3 style="font-size:1rem;margin-bottom:10px">Drawing shortcuts</h3>
@@ -7787,7 +8385,7 @@ function openOnlineMenuModal() {
     body: `<div style="text-align:center;padding:4px 0">
       <div style="display:flex;justify-content:center;margin-bottom:10px">${avatarDisc(me.avatar, "lg")}</div>
       <p style="font-weight:900;margin-bottom:4px">${esc(me.name)} · Round ${game.round} of ${game.totalRounds}</p>
-      <p class="small muted">${online.paused ? `Paused by the host at ${formatClock(rem / 1000)}s.` : game.timerSec ? `Shared host clock: ~${formatClock(rem / 1000)}s left. Menus &amp; tab switches don't stop an online round — your draft auto-checkpoints.` : "Relaxed mode — no shared timer."} Connection: <strong>${esc(online.transportLabel())}</strong>.</p>
+      <p class="small muted">${online.paused ? `Paused by the host at ${formatClock(rem / 1000)}s.` : game.timerSec ? `Shared host clock: ~${formatClock(rem / 1000)}s left. Menus &amp; tab switches don't stop an online round — your draft auto-checkpoints.` : "Relaxed mode — no shared timer."} Connection: <strong>${esc(online.transportLabel())}</strong> · ${esc(online.relayDisplayLabel())}.</p>
     </div>
     <div style="display:grid;gap:9px;margin-top:12px">
       <button class="btn btn-primary btn-lg btn-block" type="button" data-action="close-modal" data-autofocus>${icon("play")} Back to my turn</button>
@@ -7964,6 +8562,7 @@ document.addEventListener("click", e => {
       break;
     }
     case "cancel-online": online.leave(false); online.error = ""; renderHome(); break;
+    case "test-online-relays": runOnlineRelayTest().catch(() => {}); break;
     case "toggle-relay-advanced": {
       const r = document.getElementById("relayInput");
       if (r) { const v = r.value.trim(); settings.relay = v && v.toLowerCase() !== "auto" ? v : "auto"; saveSettings(); }
@@ -7977,7 +8576,7 @@ document.addEventListener("click", e => {
       if (!sv) break;
       online.savedNotice = null;
       if (sv.kind === "host") online.resumeHost(sv).catch(() => {});
-      else online.joinRoom(sv.code, { resume: sv, relay: sv.customRelay ? sv.relayUrl : "auto", skipProfileSync: true }).catch(() => {});
+      else online.joinRoom(sv.code, { resume: sv, relay: sv.relayExplicit ? sv.relayUrl : "auto", relayHint: sv.relayUrl || "", skipProfileSync: true }).catch(() => {});
       break;
     }
     case "dismiss-saved-online":
@@ -7989,8 +8588,9 @@ document.addEventListener("click", e => {
       if (!online.code) break;
       const url = online.inviteUrl();
       const isHttp = location.protocol === "http:" || location.protocol === "https:";
-      const text = isHttp ? url : `Join my Gartic Phone room ${online.code}! Open gartic-phone.html → Online → enter code ${online.code}${online.customRelay ? ` (relay: ${online.relayUrl})` : ""}
-${url}`;
+      const relay = online._inviteRelayUrl();
+      const customNote = online.relayExplicit && relay ? ` In Online → Relay & privacy, paste: ${relay}` : " Leave Relay on Auto (it searches every fallback).";
+      const text = isHttp ? url : `Join my Gartic Phone room ${online.code}! Open gartic-phone.html → Online → enter code ${online.code}.${customNote}`;
       copyText(text, isHttp ? "Invite link copied!" : "Invite copied — send the code to your crew!");
       break;
     }
@@ -8163,6 +8763,20 @@ document.addEventListener("keydown", e => {
   }
 });
 
+document.addEventListener("paste", e => {
+  const t = e.target;
+  if (!t || t.id !== "joinCodeInput") return;
+  let text = "";
+  try { text = e.clipboardData ? e.clipboardData.getData("text") : ""; } catch (_) {}
+  if (!text || !/(?:#.*room=|https?:\/\/|file:\/\/)/i.test(text)) return;
+  let inv = null;
+  try { const u = new URL(text); inv = parseRoomHash(u.hash); } catch (_) { inv = parseRoomHash(text); }
+  if (!inv) return;
+  e.preventDefault();
+  online.invite = inv; joinCodeDraft = inv.code; t.value = inv.code;
+  if (inv.relay) { relayAdvancedOpen = true; toast(`Invite code ${inv.code} + preferred relay ready.`); }
+} );
+
 document.addEventListener("visibilitychange", () => {
   if (game && game.online) {
     if (document.hidden) { try { online.sendDraft(true); if (online.isHost) online.persistHost(true); } catch (_) {} }
@@ -8187,7 +8801,7 @@ function init() {
   if (online.invite) {
     settings.mode = "online";
     joinCodeDraft = online.invite.code;
-    if (online.invite.relay) { settings.relay = online.invite.relay; relayAdvancedOpen = true; }
+    if (online.invite.relay) relayAdvancedOpen = true; // Invite relay is a preferred hint, never a reason to disable fallbacks.
   }
   renderHome();
   online.autoResumeIfReload();
