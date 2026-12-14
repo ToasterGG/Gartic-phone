@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#6d28d9">
   <meta name="color-scheme" content="dark">
+  <!-- Used only when injected onto google.com / google.co.uk by the existing fetch+document.write bookmarklet. -->
+  <meta name="gp-bookmarklet-relay" content="wss://comfortable-grande-bloggers-detect.trycloudflare.com/mqtt">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%236d28d9'/%3E%3Cpath d='M18 38c-4-13 4-22 14-22s18 9 14 22' fill='none' stroke='white' stroke-width='6' stroke-linecap='round'/%3E%3Crect x='12' y='34' width='13' height='14' rx='4' fill='%23fbbf24'/%3E%3Crect x='39' y='34' width='13' height='14' rx='4' fill='%23fbbf24'/%3E%3C/svg%3E">
   <title>Gartic Phone — Online &amp; Offline Single-File Edition</title>
   <!--
@@ -4184,6 +4186,7 @@ function brokerLabel(url, kind = "ws") {
     if (u.hostname === "broker.hivemq.com") return "HiveMQ";
     if (u.hostname === "broker.connectmq.com") return "ConnectMQ";
     if (u.hostname === "broker-cn.emqx.io") return "EMQX CN";
+    if (u.hostname.endsWith(".trycloudflare.com")) return kind === "http" ? "HTTPS relay · HTTP" : "HTTPS relay · WebSocket";
     return u.host;
   } catch (_) { return "relay"; }
 }
@@ -4196,15 +4199,37 @@ function isOpaqueEmbeddedPreview() {
   try { return location.origin === "null" || ["about:", "blob:", "data:"].includes(location.protocol); }
   catch (_) { return ["about:", "blob:", "data:"].includes(location.protocol); }
 }
+function isGoogleBookmarkletContext() {
+  if (!isEmbeddedPreview() || location.protocol !== "https:") return false;
+  const h = String(location.hostname || "").toLowerCase().replace(/^www\./, "");
+  return h === "google.com" || h === "google.co.uk";
+}
+function bookmarkletRelayUrl() {
+  if (!isGoogleBookmarkletContext()) return "";
+  try {
+    const meta = document.querySelector('meta[name="gp-bookmarklet-relay"]');
+    const url = meta ? String(meta.getAttribute("content") || "").trim() : "";
+    return validCustomRelay(url) ? url : "";
+  } catch (_) { return ""; }
+}
+function bookmarkletClientUrl() {
+  const relay = bookmarkletRelayUrl();
+  if (!relay) return "";
+  try { return `https://${new URL(relay).host}/gartic-phone.html`; }
+  catch (_) { return ""; }
+}
 function relayFailureInfo(failed) {
   const list = Array.isArray(failed) ? failed : [];
+  const bases = list.map(f => String(f.label || f.url || "relay").replace(/ ·.*$/, ""));
+  const counts = new Map();
+  for (const base of bases) counts.set(base, (counts.get(base) || 0) + 1);
   const names = [];
-  for (const f of list) {
-    let name = String(f.label || f.url || "relay").replace(/ ·.*$/, "");
-    // Keep the two same-origin transports distinct instead of printing "This server, This server".
-    if (name === "This server") name += f.kind === "http" ? " (HTTP)" : " (WebSocket)";
+  list.forEach((f, i) => {
+    let name = bases[i];
+    // Keep transports distinct whenever HTTP and WebSocket share a server/provider label.
+    if (counts.get(bases[i]) > 1) name += f.kind === "http" ? " (HTTP)" : " (WebSocket)";
     if (!names.includes(name)) names.push(name);
-  }
+  });
   const routes = names.join(", ") || "configured relays";
   const diagnostics = list.map(f => `${f.label || f.url || "relay"}: ${f.error || "failed"}`).join("\n");
   const previewAuth = list.some(f => {
@@ -4221,6 +4246,8 @@ function relayFailureInfo(failed) {
     message = "The page loaded, but its relay requests were rejected with HTTP 403 (preview authorization missing). Open port 8787 through Arena's Live Preview button rather than a copied preview URL, or download gartic-phone.html and open it in a normal browser tab.";
   } else if (isOpaqueEmbeddedPreview()) {
     message = "This embedded file preview is blocking online connections. Use the Gartic Phone Online Live Preview (port 8787), or download gartic-phone.html and open it in a normal browser tab. Solo and Pass & play still work here.";
+  } else if (isGoogleBookmarkletContext()) {
+    message = `The bookmarklet loaded, but no game relay responded (${routes}). Check that the configured HTTPS relay is still online and that your network allows its hostname, then tap Test relays. Your bookmark does not need to change.`;
   } else if (isEmbeddedPreview()) {
     // Some viewers use a regular HTTPS iframe rather than an opaque srcdoc frame, so origin === "null"
     // is not sufficient. If every transport failed inside a frame, identify the actual boundary.
@@ -4231,8 +4258,8 @@ function relayFailureInfo(failed) {
   return { routes, diagnostics, message };
 }
 function makeInviteUrl(code, relay = "") {
-  let base = "";
-  try { base = location.href.split("#")[0]; } catch (_) {}
+  let base = bookmarkletClientUrl();
+  if (!base) { try { base = location.href.split("#")[0]; } catch (_) {} }
   const extra = relay && validCustomRelay(relay) ? `&r=${encodeURIComponent(relay)}` : "";
   return `${base}#room=${code}${extra}`;
 }
@@ -4357,7 +4384,13 @@ class OnlineRoom {
     if (explicit) return withHttpFallback(explicit, { explicit: true });
 
     const list = [];
-    const sameHttp = sameOriginHttpRelayUrl(), sameWs = sameOriginMqttUrl();
+    const googleBookmark = isGoogleBookmarkletContext();
+    const bookmarkRelay = bookmarkletRelayUrl();
+    // The existing bookmarklet doc.writes onto google.com: Google is never the game relay.
+    // Use the HTML's configured HTTPS/443 relay first, then retain every public fallback.
+    if (bookmarkRelay) list.push(...withHttpFallback(bookmarkRelay, { priority: -10, group: "bookmarklet:https" }));
+    const sameHttp = googleBookmark ? "" : sameOriginHttpRelayUrl();
+    const sameWs = googleBookmark ? "" : sameOriginMqttUrl();
     if (sameHttp) list.push(desc(sameHttp, "http", { custom: true, probe: true, priority: 0, group: "origin", timeout: 3500 }));
     if (sameWs) list.push(desc(sameWs, "ws", { custom: true, probe: true, priority: 1, group: "origin", deferMs: 1000, timeout: 2800 }));
     const publicList = Array.isArray(window.GP_PUBLIC_BROKERS) ? window.GP_PUBLIC_BROKERS.slice(0, 8) : PUBLIC_BROKERS;
@@ -6580,7 +6613,7 @@ function onlineHomePanelHTML() {
         <input class="text-input" id="relayInput" type="url" spellcheck="false" placeholder="auto · or wss://your-host/mqtt" value="${esc(custom)}">
         <div class="row wrap" style="margin-top:9px;gap:7px"><button class="btn btn-sm btn-ghost" type="button" data-action="test-online-relays">${icon("globe")} ${relayTestState && relayTestState.running ? "Testing…" : "Test relays"}</button><span class="tiny muted">Checks real connect + subscribe + echo.</span></div>
         <div id="relayTestResults">${relayTestHTML()}</div>
-        <p class="tiny muted" style="margin:9px 0 0"><strong>Auto</strong> races this server's HTTP/WebSocket relay (when hosted with <code>relay-server.mjs</code>) plus <strong>EMQX (primary + alternate hostname), HiveMQ and ConnectMQ</strong>—four endpoints across three providers. Reachable provider routes stay as hot standbys, and players using different relays can still share one room code. Room packets use AES-GCM with per-player pairwise keys wherever Web Crypto is available; P2P DataChannels use DTLS.</p>
+        <p class="tiny muted" style="margin:9px 0 0">${isGoogleBookmarkletContext() ? `<strong>Bookmarklet mode:</strong> Auto tries the HTML's configured HTTPS/443 relay first and never mistakes google.com for a relay. ` : ""}<strong>Auto</strong> races this server's HTTP/WebSocket relay (when hosted with <code>relay-server.mjs</code>) plus <strong>EMQX (primary + alternate hostname), HiveMQ and ConnectMQ</strong>—four endpoints across three providers. Reachable provider routes stay as hot standbys, and players using different relays can still share one room code. Room packets use AES-GCM with per-player pairwise keys wherever Web Crypto is available; P2P DataChannels use DTLS.</p>
       </div>` : ""}
     </div>
   </div>`;
@@ -6904,9 +6937,11 @@ function renderOnlineLobby() {
       </div>
       <div class="grow" style="min-width:200px">
         <div style="font-weight:900;margin-bottom:3px">${isHost ? "Invite your crew" : "You're in! Invite more doodlers"}</div>
-        <p class="tiny muted" style="margin:0 0 9px">${isHttp
-          ? "Share the link or the 6-character code. Friends can join from any browser."
-          : `Friends open this HTML file, choose <strong>Online</strong>, and enter <strong>${esc(room.code)}</strong>.${online.relayExplicit ? " This room uses a custom relay — share the invite link or relay URL too." : " Leave Relay on Auto; the host advertises this room on every reachable fallback."}`}</p>
+        <p class="tiny muted" style="margin:0 0 9px">${isGoogleBookmarkletContext()
+          ? `Friends using the same bookmark join with <strong>${esc(room.code)}</strong>. The invite link opens the direct HTTPS game for other browsers.`
+          : isHttp
+            ? "Share the link or the 6-character code. Friends can join from any browser."
+            : `Friends open this HTML file, choose <strong>Online</strong>, and enter <strong>${esc(room.code)}</strong>.${online.relayExplicit ? " This room uses a custom relay — share the invite link or relay URL too." : " Leave Relay on Auto; the host advertises this room on every reachable fallback."}`}</p>
         <div class="row wrap" style="gap:7px">
           <button class="btn btn-sm btn-purple" type="button" data-action="copy-invite">${icon("link")} Copy invite link</button>
           <button class="btn btn-sm btn-ghost" type="button" data-action="copy-code">${icon("copy")} Copy code</button>
@@ -8844,5 +8879,5 @@ function init() {
 init();
 
   </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a69c3a46881e53a0',t:'MTc5NzI0MTAyMg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a69c3a46881e53a0',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a69c5c88887d1484',t:'MTc5NzI0MjQyNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a69c5c88887d1484',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
