@@ -4187,9 +4187,48 @@ function brokerLabel(url, kind = "ws") {
     return u.host;
   } catch (_) { return "relay"; }
 }
+function isEmbeddedPreview() {
+  try { return window !== window.top; }
+  catch (_) { return true; }
+}
 function isOpaqueEmbeddedPreview() {
-  try { return window !== window.top && (location.origin === "null" || ["about:", "blob:", "data:"].includes(location.protocol)); }
+  if (!isEmbeddedPreview()) return false;
+  try { return location.origin === "null" || ["about:", "blob:", "data:"].includes(location.protocol); }
   catch (_) { return ["about:", "blob:", "data:"].includes(location.protocol); }
+}
+function relayFailureInfo(failed) {
+  const list = Array.isArray(failed) ? failed : [];
+  const names = [];
+  for (const f of list) {
+    let name = String(f.label || f.url || "relay").replace(/ ·.*$/, "");
+    // Keep the two same-origin transports distinct instead of printing "This server, This server".
+    if (name === "This server") name += f.kind === "http" ? " (HTTP)" : " (WebSocket)";
+    if (!names.includes(name)) names.push(name);
+  }
+  const routes = names.join(", ") || "configured relays";
+  const diagnostics = list.map(f => `${f.label || f.url || "relay"}: ${f.error || "failed"}`).join("\n");
+  const previewAuth = list.some(f => {
+    if (!/HTTP relay 403/i.test(f.error || "")) return false;
+    try { return new URL(f.url).hostname.endsWith(".e2b.app"); } catch (_) { return false; }
+  });
+  let message = "";
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    message = "Your browser reports that it is offline. Reconnect to the internet, then tap Test relays under Relay & privacy.";
+  } else if (!list.length) {
+    message = "";
+  } else if (previewAuth) {
+    // Live Preview can itself be framed: a concrete 403 is more actionable than a generic frame warning.
+    message = "The page loaded, but its relay requests were rejected with HTTP 403 (preview authorization missing). Open port 8787 through Arena's Live Preview button rather than a copied preview URL, or download gartic-phone.html and open it in a normal browser tab.";
+  } else if (isOpaqueEmbeddedPreview()) {
+    message = "This embedded file preview is blocking online connections. Use the Gartic Phone Online Live Preview (port 8787), or download gartic-phone.html and open it in a normal browser tab. Solo and Pass & play still work here.";
+  } else if (isEmbeddedPreview()) {
+    // Some viewers use a regular HTTPS iframe rather than an opaque srcdoc frame, so origin === "null"
+    // is not sufficient. If every transport failed inside a frame, identify the actual boundary.
+    message = `This embedded preview appears to be blocking every online connection (${routes}). Use the Gartic Phone Online Live Preview (port 8787), or download gartic-phone.html and open it in a normal browser tab—not the file viewer. Expand Relay diagnostics for the exact browser errors.`;
+  } else {
+    message = `Could not reach any online relay (${routes}). Expand Relay diagnostics for the exact errors. Check your internet/firewall (outbound WSS ports 8084/8884), tap Test relays under Relay & privacy, or host relay-server.mjs.`;
+  }
+  return { routes, diagnostics, message };
 }
 function makeInviteUrl(code, relay = "") {
   let base = "";
@@ -4371,14 +4410,9 @@ class OnlineRoom {
 
   _relayFailureMessage(fallback, joining = false) {
     const st = this.relayStatus();
-    const failed = st.failed || [];
-    this.lastRelayError = failed.map(f => `${f.label}: ${f.error}`).join("\n");
-    if (!st.ready.length && isOpaqueEmbeddedPreview()) {
-      return "This embedded file preview is blocking online connections. Use the Live Preview (port 8787), or download gartic-phone.html and open it in a normal browser tab. Solo and Pass & play still work here.";
-    }
-    if (!st.ready.length && failed.length) {
-      return `Could not reach any online relay (${failed.map(f => f.label.replace(/ ·.*$/, "")).join(", ")}). Check your internet/firewall, tap Test relays under Relay & privacy, or host relay-server.mjs.`;
-    }
+    const info = relayFailureInfo(st.failed || []);
+    this.lastRelayError = info.diagnostics;
+    if (!st.ready.length && info.message) return info.message;
     return fallback;
   }
 
@@ -6505,7 +6539,7 @@ function relayTestHTML() {
     return `<div class="spread" style="padding:5px 0;border-top:1px solid rgba(255,255,255,.06)"><span>${esc(r.label)} <span class="muted">· ${r.kind === "http" ? "HTTP" : "WebSocket"}</span></span><span class="tiny">${status}</span></div>`;
   }).join("");
   const ok = relayTestState.results.filter(r => r.ok).length;
-  return `<div style="margin-top:9px">${rows}<p class="tiny muted" style="margin:8px 0 0">${relayTestState.running ? "Testing connect + subscribe + encrypted-style message echo…" : ok ? `${ok} relay${ok === 1 ? " is" : "s are"} reachable. Auto keeps reachable relays as hot standbys.` : isOpaqueEmbeddedPreview() ? "No relay responded. Arena's built-in file viewer blocks networking—use Live Preview (8787) or open the downloaded HTML directly." : "No relay responded. Check your connection/firewall or self-host relay-server.mjs."}</p></div>`;
+  return `<div style="margin-top:9px">${rows}<p class="tiny muted" style="margin:8px 0 0">${relayTestState.running ? "Testing connect + subscribe + encrypted-style message echo…" : ok ? `${ok} relay${ok === 1 ? " is" : "s are"} reachable. Auto keeps reachable relays as hot standbys.` : relayFailureInfo(relayTestState.results).message}</p></div>`;
 }
 
 function onlineHomePanelHTML() {
@@ -8810,5 +8844,5 @@ function init() {
 init();
 
   </script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a69c3a46881e53a0',t:'MTc5NzI0MTAyMg=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a69c3a46881e53a0',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>
