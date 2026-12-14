@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#6d28d9">
   <meta name="color-scheme" content="dark">
-  <!-- Used only when injected onto google.com / google.co.uk by the existing fetch+document.write bookmarklet. -->
+  <!-- Used only by the existing Google fetch+document.write bookmarklet. Comma/space-separate optional backups. -->
   <meta name="gp-bookmarklet-relay" content="wss://comfortable-grande-bloggers-detect.trycloudflare.com/mqtt">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='15' fill='%236d28d9'/%3E%3Cpath d='M18 38c-4-13 4-22 14-22s18 9 14 22' fill='none' stroke='white' stroke-width='6' stroke-linecap='round'/%3E%3Crect x='12' y='34' width='13' height='14' rx='4' fill='%23fbbf24'/%3E%3Crect x='39' y='34' width='13' height='14' rx='4' fill='%23fbbf24'/%3E%3C/svg%3E">
   <title>Gartic Phone — Online &amp; Offline Single-File Edition</title>
@@ -3734,9 +3734,13 @@ class HttpRelayLink {
     const ctl = new AbortController(); this._controllers.add(ctl);
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
+      const credentials = this._credentials();
       const res = await fetch(this.url, {
-        method: "POST", mode: "cors", credentials: this._credentials(), cache: "no-store",
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op, ...body }), signal: ctl.signal
+        method: "POST", mode: "cors", credentials, cache: "no-store",
+        // Cross-origin JSON triggers an OPTIONS preflight. A text/plain JSON envelope is CORS-safelisted,
+        // so restrictive proxies that block OPTIONS can still use the full HTTP relay. Node parses the body.
+        headers: { "Content-Type": credentials === "same-origin" ? "application/json" : "text/plain" },
+        body: JSON.stringify({ op, ...body }), signal: ctl.signal
       });
       if (!res.ok) { const e = new Error(res.status === 404 ? "HTTP relay not hosted here" : `HTTP relay ${res.status}`); e.status = res.status; throw e; }
       const data = await res.json();
@@ -3744,6 +3748,7 @@ class HttpRelayLink {
       return data;
     } catch (err) {
       if (err && err.name === "AbortError") throw new Error("HTTP relay timed out");
+      if (err && err.name === "TypeError") throw new Error("Failed to fetch (HTTPS blocked, DNS, or CORS)");
       throw err;
     } finally { clearTimeout(timer); this._controllers.delete(ctl); }
   }
@@ -4186,7 +4191,12 @@ function brokerLabel(url, kind = "ws") {
     if (u.hostname === "broker.hivemq.com") return "HiveMQ";
     if (u.hostname === "broker.connectmq.com") return "ConnectMQ";
     if (u.hostname === "broker-cn.emqx.io") return "EMQX CN";
-    if (u.hostname.endsWith(".trycloudflare.com")) return kind === "http" ? "HTTPS relay · HTTP" : "HTTPS relay · WebSocket";
+    if (u.hostname.endsWith(".trycloudflare.com")) {
+      const urls = bookmarkletRelayUrls();
+      const idx = urls.findIndex(url => { try { return new URL(url).host === u.host; } catch (_) { return false; } });
+      const suffix = idx >= 0 && urls.length > 1 ? ` ${idx + 1}` : "";
+      return `HTTPS relay${suffix} · ${kind === "http" ? "HTTP" : "WebSocket"}`;
+    }
     return u.host;
   } catch (_) { return "relay"; }
 }
@@ -4204,16 +4214,23 @@ function isGoogleBookmarkletContext() {
   const h = String(location.hostname || "").toLowerCase().replace(/^www\./, "");
   return h === "google.com" || h === "google.co.uk";
 }
-function bookmarkletRelayUrl() {
-  if (!isGoogleBookmarkletContext()) return "";
+function bookmarkletRelayUrls() {
+  if (!isGoogleBookmarkletContext()) return [];
   try {
     const meta = document.querySelector('meta[name="gp-bookmarklet-relay"]');
-    const url = meta ? String(meta.getAttribute("content") || "").trim() : "";
-    return validCustomRelay(url) ? url : "";
-  } catch (_) { return ""; }
+    const raw = meta ? String(meta.getAttribute("content") || "") : "";
+    const out = [];
+    for (const url of raw.split(/[\s,]+/).filter(Boolean)) {
+      if (validCustomRelay(url) && !out.includes(url)) out.push(url);
+      if (out.length >= 4) break;
+    }
+    return out;
+  } catch (_) { return []; }
 }
-function bookmarkletClientUrl() {
-  const relay = bookmarkletRelayUrl();
+function bookmarkletRelayUrl() { return bookmarkletRelayUrls()[0] || ""; }
+function bookmarkletClientUrl(preferredRelay = "") {
+  const urls = bookmarkletRelayUrls();
+  const relay = urls.includes(preferredRelay) ? preferredRelay : urls[0];
   if (!relay) return "";
   try { return `https://${new URL(relay).host}/gartic-phone.html`; }
   catch (_) { return ""; }
@@ -4231,7 +4248,9 @@ function relayFailureInfo(failed) {
     if (!names.includes(name)) names.push(name);
   });
   const routes = names.join(", ") || "configured relays";
-  const diagnostics = list.map(f => `${f.label || f.url || "relay"}: ${f.error || "failed"}`).join("\n");
+  let context = "";
+  try { context = `${location.origin}${isEmbeddedPreview() ? " (embedded)" : ""}`; } catch (_) {}
+  const diagnostics = (context ? `Context: ${context}\n` : "") + list.map(f => `${f.label || f.url || "relay"}: ${f.error || "failed"}`).join("\n");
   const previewAuth = list.some(f => {
     if (!/HTTP relay 403/i.test(f.error || "")) return false;
     try { return new URL(f.url).hostname.endsWith(".e2b.app"); } catch (_) { return false; }
@@ -4258,7 +4277,7 @@ function relayFailureInfo(failed) {
   return { routes, diagnostics, message };
 }
 function makeInviteUrl(code, relay = "") {
-  let base = bookmarkletClientUrl();
+  let base = bookmarkletClientUrl(relay);
   if (!base) { try { base = location.href.split("#")[0]; } catch (_) {} }
   const extra = relay && validCustomRelay(relay) ? `&r=${encodeURIComponent(relay)}` : "";
   return `${base}#room=${code}${extra}`;
@@ -4385,10 +4404,10 @@ class OnlineRoom {
 
     const list = [];
     const googleBookmark = isGoogleBookmarkletContext();
-    const bookmarkRelay = bookmarkletRelayUrl();
+    const bookmarkRelays = bookmarkletRelayUrls();
     // The existing bookmarklet doc.writes onto google.com: Google is never the game relay.
-    // Use the HTML's configured HTTPS/443 relay first, then retain every public fallback.
-    if (bookmarkRelay) list.push(...withHttpFallback(bookmarkRelay, { priority: -10, group: "bookmarklet:https" }));
+    // Use the HTML's configured HTTPS/443 relay(s) first, then retain every public fallback.
+    bookmarkRelays.forEach((url, i) => list.push(...withHttpFallback(url, { priority: -10 + i, group: `bookmarklet:${i}` })));
     const sameHttp = googleBookmark ? "" : sameOriginHttpRelayUrl();
     const sameWs = googleBookmark ? "" : sameOriginMqttUrl();
     if (sameHttp) list.push(desc(sameHttp, "http", { custom: true, probe: true, priority: 0, group: "origin", timeout: 3500 }));
@@ -4429,7 +4448,15 @@ class OnlineRoom {
 
   inviteUrl() {
     if (!this.code) return "";
-    return makeInviteUrl(this.code, this._inviteRelayUrl());
+    let relay = this._inviteRelayUrl();
+    if (isGoogleBookmarkletContext()) {
+      const configured = bookmarkletRelayUrls();
+      const healthy = this.relayStatus().ready
+        .map(r => r.kind === "http" ? wsRelayUrlForHttp(r.url) : r.url)
+        .find(url => configured.includes(url));
+      if (healthy) relay = healthy;
+    }
+    return makeInviteUrl(this.code, relay);
   }
 
   relayStatus() { return this.mqtt && this.mqtt.status ? this.mqtt.status() : { ready: [], failed: [], pending: [], backups: 0, total: 0 }; }
@@ -8879,5 +8906,5 @@ function init() {
 init();
 
   </script>
-<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a69c5c88887d1484',t:'MTc5NzI0MjQyNQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a69c5c88887d1484',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</body>
 </html>
