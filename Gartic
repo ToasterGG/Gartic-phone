@@ -379,6 +379,31 @@
     .canvas-stage canvas { width: 100%; height: 100%; display: block; background: #fff; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
     .canvas-stage.tool-eraser canvas { cursor: cell; }
     .canvas-stage.tool-fill canvas { cursor: copy; }
+    .canvas-stage.has-custom-cursor canvas { cursor: none !important; }
+    .canvas-onion { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; opacity: .24; mix-blend-mode: multiply; z-index: 2; }
+    .canvas-cursor {
+      position: absolute; left: 0; top: 0; width: 12px; height: 12px;
+      transform: translate(-50%, -50%); pointer-events: none; z-index: 5;
+      border-radius: 50%; border: 2px solid #ffffff; mix-blend-mode: difference;
+    }
+    .canvas-cursor::after {
+      content: ""; position: absolute; left: 50%; top: 50%;
+      width: 3px; height: 3px; margin: -1.5px 0 0 -1.5px;
+      border-radius: 50%; background: #ffffff;
+    }
+    .canvas-cursor.is-eraser { border-style: dashed; }
+    .canvas-cursor.is-crosshair {
+      border-radius: 0; border: none; width: 22px !important; height: 22px !important;
+      background:
+        linear-gradient(#ffffff, #ffffff) center / 100% 2px no-repeat,
+        linear-gradient(#ffffff, #ffffff) center / 2px 100% no-repeat;
+    }
+    .canvas-cursor.is-crosshair::after { display: none; }
+    .mode-desc { margin: 7px 0 0; font-size: .78rem; color: var(--muted); }
+    .anim-player { padding: 14px 16px; margin-bottom: 14px; border-radius: 16px; }
+    .anim-player-stage { margin-top: 10px; padding: 6px; background: #fff; border-radius: 12px; border: 1px solid #e9e2f7; }
+    .anim-player-stage img { width: 100%; aspect-ratio: 8 / 5; object-fit: contain; display: block; border-radius: 7px; background: #fff; }
+    .previous-drawing.compact-ref { max-width: 280px; margin: 0 auto 12px; }
     .canvas-hint { width: 100%; display: flex; justify-content: space-between; gap: 10px; margin-top: 8px; color: var(--faint); font-size: .74rem; }
     .tool-rail { padding: 10px; border-radius: 15px; background: rgba(14, 9, 25, .62); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
     .rail-label { font-size: .66rem; font-weight: 900; letter-spacing: .1em; text-transform: uppercase; color: var(--faint); margin-bottom: 5px; }
@@ -4179,6 +4204,54 @@ const PALETTE = [
 ];
 const BRUSH_SIZES = [3, 6, 11, 19];
 
+const VALID_GAMEMODES = ["classic", "knockoff", "animation", "secret", "sandwich", "complement"];
+const GAMEMODE_INFO = {
+  classic:    { name: "Normal",    desc: "Classic telephone: write a prompt, draw it, describe it, repeat." },
+  knockoff:   { name: "Knock-Off", desc: "Drawing telephone: draw first, then redraw each other's art." },
+  animation:  { name: "Animation", desc: "Onion-skin flipbook: draw frame by frame over a ghost of the last frame." },
+  secret:     { name: "Secret",    desc: "Blind ink: finished strokes vanish while you draw until the reveal." },
+  sandwich:   { name: "Sandwich",  desc: "Two drawings sandwiched between captions: Prompt → Draw → Redraw → Describe." },
+  complement: { name: "Add-On",    desc: "Build together: draw a base, then everyone adds doodles onto the same canvas." }
+};
+function gamemodeLabel(mode) { return (GAMEMODE_INFO[mode] || GAMEMODE_INFO.classic).name; }
+function gamemodeDesc(mode) { return (GAMEMODE_INFO[mode] || GAMEMODE_INFO.classic).desc; }
+function roundKindForMode(mode, round) {
+  const r = Math.max(1, Math.floor(+round || 1));
+  switch (mode) {
+    case "knockoff":
+    case "animation":
+    case "complement":
+      return "drawing";
+    case "sandwich":
+      return (r - 1) % 3 === 0 ? "text" : "drawing";
+    case "secret":
+    case "classic":
+    default:
+      return r % 2 === 1 ? "text" : "drawing";
+  }
+}
+function lastRealEntryInBook(book, beforeRound = Infinity) {
+  if (!book || !Array.isArray(book.entries)) return null;
+  for (let i = book.entries.length - 1; i >= 0; i--) {
+    const e = book.entries[i];
+    if (!e || e.skipped) continue;
+    const er = Number.isFinite(+e.round) ? +e.round : (i + 1);
+    if (er < beforeRound) return e;
+  }
+  return null;
+}
+function expectedTurnKindForBook(mode, book, round) {
+  if (mode === "knockoff" || mode === "animation" || mode === "complement") return "drawing";
+  const lastReal = lastRealEntryInBook(book, round);
+  if (!lastReal) return roundKindForMode(mode, 1);
+  if (mode === "sandwich") {
+    if (lastReal.kind === "text") return "drawing";
+    const prev2 = lastRealEntryInBook(book, Number.isFinite(+lastReal.round) ? +lastReal.round : round);
+    return prev2 && prev2.kind === "drawing" ? "text" : "drawing";
+  }
+  return lastReal.kind === "text" ? "drawing" : "text";
+}
+
 const ICONS = {
   pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/>',
   text: '<path d="M4 6V4h16v2"/><path d="M12 4v16"/><path d="M9 20h6"/>',
@@ -6415,6 +6488,61 @@ function botDescribeEntry(prevEntry, bot, vibe = "classic", bookId = "b", round 
   return { kind: "text", playerId: bot.id, round, text, scene: normalizeScene(parseScene(text)) };
 }
 
+function botRedrawEntry(prevEntry, bot, vibe = "classic", bookId = "b", round = 2, mode = "knockoff") {
+  const seed = hashStr(`${bookId}:${round}:${bot.id}:${mode}:${vibe}`);
+  const rng = mulberry32(seed);
+  if (mode === "complement" && prevEntry && Array.isArray(prevEntry.actions) && visibleActions(prevEntry.actions).length) {
+    const d = new DoodleBuilder(rng, bot);
+    const sc = normalizeScene(prevEntry.scene || weightedCandidate(analyzeHumanDrawing(prevEntry).candidates, rng));
+    const sideX = round % 2 === 0 ? 150 + rng() * 140 : 670 + rng() * 140;
+    const sideY = 175 + rng() * 260;
+    const extraSc = normalizeScene({
+      subject: pick(SUBJECT_IDS, rng),
+      action: pick(["dance", "jump", "fly", "magic", "sing"], rng),
+      place: sc.place,
+      mood: pick(MOOD_IDS, rng),
+      twist: pick(TWIST_IDS, rng),
+      count: 1
+    });
+    d.save(sideX, sideY, 0.38 + rng() * 0.14, (rng() - 0.5) * 0.28);
+    drawOneSubject(d, extraSc, rng);
+    d.restore();
+    d.star(110 + rng() * 740, 80 + rng() * 140, 14, pick(["#fde047", "#f472b6", "#67e8f9", "#34d399"], rng), INK, 3);
+    d.sparkle(80 + rng() * 800, 90 + rng() * 420, 10, bot.accent || "#9880ff");
+    const rawMerged = prevEntry.actions.concat(d.actions);
+    const merged = typeof capDrawingActions === "function" ? capDrawingActions(rawMerged) : rawMerged;
+    return {
+      kind: "drawing",
+      playerId: bot.id,
+      botMade: true,
+      round,
+      img: actionsToPNG(merged),
+      actions: merged,
+      scene: sc
+    };
+  }
+  let scene;
+  if (mode === "animation" && prevEntry && prevEntry.scene) {
+    scene = normalizeScene({ ...prevEntry.scene });
+    if (rng() < 0.65) scene.action = pick(["jump", "dance", "fly", "run", "sing", "magic", "pose"], rng);
+    if (rng() < 0.5) scene.mood = pick(MOOD_IDS, rng);
+    if (rng() < 0.45) scene.twist = pick(TWIST_IDS, rng);
+  } else {
+    const desc = botDescribeEntry(prevEntry || { kind: "drawing", actions: [], botMade: false }, bot, vibe, bookId, round);
+    scene = desc.scene;
+  }
+  const rendered = renderBotScene(scene, bot, seed);
+  return {
+    kind: "drawing",
+    playerId: bot.id,
+    botMade: true,
+    round,
+    img: rendered.img,
+    actions: rendered.actions,
+    scene: rendered.scene
+  };
+}
+
 
   /* ========================= Responsive pointer drawing editor & stroke replay ========================= */
 const EDITOR_TOOLS = new Set(["pen", "line", "rect", "ellipse", "fill", "eraser"]);
@@ -6464,6 +6592,11 @@ class DrawingEditor {
     this.ctx = canvas.getContext("2d", { willReadFrequently: true });
     this.actions = [];
     this.redoStack = [];
+    this.baseActions = Array.isArray(opts.baseActions) ? opts.baseActions.slice() : [];
+    this.blind = !!opts.blind;
+    this.cursorEl = opts.cursorEl || null;
+    this.stageEl = opts.stageEl || (canvas && canvas.parentElement) || null;
+    this.cursorPos = null;
     this.tool = "pen";
     this.color = PALETTE[0];
     this.size = BRUSH_SIZES[1];
@@ -6478,15 +6611,55 @@ class DrawingEditor {
     this.handleMove = this.onPointerMove.bind(this);
     this.handleUp = this.onPointerUp.bind(this);
     this.handleCancel = this.onPointerCancel.bind(this);
+    this.handleLeave = this.onPointerLeave.bind(this);
     this.handleContext = e => e.preventDefault();
     canvas.addEventListener("pointerdown", this.handleDown);
+    canvas.addEventListener("pointerenter", this.handleMove);
     canvas.addEventListener("pointermove", this.handleMove);
     canvas.addEventListener("pointerup", this.handleUp);
     canvas.addEventListener("pointercancel", this.handleCancel);
+    canvas.addEventListener("pointerleave", this.handleLeave);
     canvas.addEventListener("lostpointercapture", this.handleCancel);
     canvas.addEventListener("contextmenu", this.handleContext);
     this.renderNow();
     this.notify();
+  }
+
+  _updateCursor(e = null) {
+    if (!this.cursorEl || this.destroyed) return;
+    if (e && e.pointerType === "touch") {
+      this.cursorPos = null;
+      this.cursorEl.classList.add("hidden");
+      if (this.stageEl) this.stageEl.classList.remove("has-custom-cursor");
+      return;
+    }
+    const r = this.canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const isRound = this.tool === "pen" || this.tool === "eraser";
+    const px = Math.max(8, Math.round(this.effectiveWidth() * r.width / W));
+    if (isRound) {
+      this.cursorEl.style.width = `${px}px`;
+      this.cursorEl.style.height = `${px}px`;
+    }
+    this.cursorEl.classList.toggle("is-crosshair", !isRound);
+    this.cursorEl.classList.toggle("is-eraser", this.tool === "eraser");
+    if (e) {
+      this.cursorPos = {
+        x: clamp(e.clientX - r.left, 0, r.width),
+        y: clamp(e.clientY - r.top, 0, r.height)
+      };
+    }
+    if (!this.cursorPos) return;
+    this.cursorEl.style.left = `${this.cursorPos.x.toFixed(1)}px`;
+    this.cursorEl.style.top = `${this.cursorPos.y.toFixed(1)}px`;
+    this.cursorEl.classList.remove("hidden");
+    if (this.stageEl) this.stageEl.classList.add("has-custom-cursor");
+  }
+
+  onPointerLeave() {
+    this.cursorPos = null;
+    if (this.cursorEl) this.cursorEl.classList.add("hidden");
+    if (this.stageEl) this.stageEl.classList.remove("has-custom-cursor");
   }
 
   pointFromEvent(e) {
@@ -6504,6 +6677,7 @@ class DrawingEditor {
   onPointerDown(e) {
     if (this.destroyed || this.pointerId !== null) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
+    this._updateCursor(e);
     e.preventDefault();
     const pt = this.pointFromEvent(e);
     if (this.tool === "fill") {
@@ -6538,7 +6712,9 @@ class DrawingEditor {
   }
 
   onPointerMove(e) {
-    if (this.destroyed || e.pointerId !== this.pointerId || !this.draft) return;
+    if (this.destroyed) return;
+    this._updateCursor(e);
+    if (e.pointerId !== this.pointerId || !this.draft) return;
     e.preventDefault();
     if (this.draft.k === "s") {
       let events = [e];
@@ -6590,23 +6766,30 @@ class DrawingEditor {
 
   renderNow() {
     if (this.destroyed) return;
-    renderActions(this.ctx, this.actions, { draft: this.draft });
+    if (this.blind) {
+      renderActions(this.ctx, [], { draft: this.draft });
+      return;
+    }
+    const list = this.baseActions.length ? this.baseActions.concat(this.actions) : this.actions;
+    renderActions(this.ctx, list, { draft: this.draft });
   }
 
   setTool(tool) {
     if (!EDITOR_TOOLS.has(tool)) return;
     this.tool = tool;
+    this._updateCursor();
     this.notify();
   }
   setColor(color) {
     if (!/^#[0-9a-f]{6}$/i.test(color || "")) return;
     this.color = color.toLowerCase();
     if (this.tool === "eraser") this.tool = "pen";
+    this._updateCursor();
     this.notify();
   }
   setSize(size) {
     const n = +size;
-    if (BRUSH_SIZES.includes(n)) { this.size = n; this.notify(); }
+    if (BRUSH_SIZES.includes(n)) { this.size = n; this._updateCursor(); this.notify(); }
   }
   undo() {
     if (this.pointerId !== null || !this.actions.length) return;
@@ -6620,8 +6803,13 @@ class DrawingEditor {
   }
   clear() {
     if (this.pointerId !== null || !this.actions.length) return;
-    this.actions.push({ k: "clear" });
-    this.redoStack = [];
+    if (this.baseActions.length) {
+      this.actions = [];
+      this.redoStack = [];
+    } else {
+      this.actions.push({ k: "clear" });
+      this.redoStack = [];
+    }
     this.renderNow(); this.notify();
   }
   loadActions(actions) {
@@ -6650,11 +6838,13 @@ class DrawingEditor {
       this.draft = null; this.draftStart = null; this.pointerId = null;
     }
     if (this.raf) { cancelAnimationFrame(this.raf); this.raf = 0; }
-    this.renderNow();
+    const combined = this.baseActions.length ? this.baseActions.concat(this.actions) : this.actions.slice();
+    const capped = this.baseActions.length && typeof capDrawingActions === "function" ? capDrawingActions(combined) : combined;
+    renderActions(this.ctx, capped);
     const hasInk = visibleActions(this.actions).length > 0;
     let img = "";
-    try { img = this.canvas.toDataURL("image/png"); } catch (_) { img = actionsToPNG(this.actions); }
-    return { actions: this.actions.slice(), img, hasInk };
+    try { img = this.canvas.toDataURL("image/png"); } catch (_) { img = actionsToPNG(capped); }
+    return { actions: capped, img, hasInk };
   }
 
   destroy() {
@@ -6662,10 +6852,13 @@ class DrawingEditor {
     this.destroyed = true;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
+    this.onPointerLeave();
     this.canvas.removeEventListener("pointerdown", this.handleDown);
+    this.canvas.removeEventListener("pointerenter", this.handleMove);
     this.canvas.removeEventListener("pointermove", this.handleMove);
     this.canvas.removeEventListener("pointerup", this.handleUp);
     this.canvas.removeEventListener("pointercancel", this.handleCancel);
+    this.canvas.removeEventListener("pointerleave", this.handleLeave);
     this.canvas.removeEventListener("lostpointercapture", this.handleCancel);
     this.canvas.removeEventListener("contextmenu", this.handleContext);
   }
@@ -6931,8 +7124,10 @@ function ensureEntryImage(entry) {
 function entryToWire(entry) {
   if (!entry || typeof entry !== "object") return null;
   const round = clamp(Math.floor(+entry.round || 1), 1, 12);
+  const pid = entry.playerId ? String(entry.playerId).slice(0, 64) : "";
   if (entry.kind === "text") {
     const out = { kind: "text", round, text: safePromptText(entry.text), botMade: !!entry.botMade };
+    if (pid) out.playerId = pid;
     if (entry.timedOut) out.timedOut = true;
     if (entry.awayFilled) out.awayFilled = true;
     if (entry.skipped) out.skipped = true;
@@ -6940,6 +7135,7 @@ function entryToWire(entry) {
   }
   if (entry.kind === "drawing") {
     const out = { kind: "drawing", round, actions: sanitizeActions(entry.actions), botMade: !!entry.botMade };
+    if (pid) out.playerId = pid;
     if (entry.timedOut) out.timedOut = true;
     if (entry.awayFilled) out.awayFilled = true;
     if (entry.skipped) out.skipped = true;
@@ -6969,6 +7165,7 @@ function sanitizePresentationState(raw, fallbackGameId = "") {
 function sanitizeSettingsForRoom(raw) {
   const r = raw || {};
   return {
+    gamemode: VALID_GAMEMODES.includes(r.gamemode) ? r.gamemode : "classic",
     timer: VALID_TIMERS.includes(+r.timer) ? +r.timer : 30,
     turns: VALID_TURNS.includes(String(r.turns)) ? String(r.turns) : "auto",
     vibe: VALID_VIBES.includes(r.vibe) ? r.vibe : "classic",
@@ -9727,6 +9924,7 @@ class OnlineRoom {
     const tr = connected ? rec.transport : "offline";
     if (pub && (pub.connected !== connected || pub.transport !== tr)) {
       pub.connected = connected; pub.transport = tr;
+      if (connected && pub.awayOut) pub.awayOut = false;
       if (bump) this.room.rev++;
       if (this.room.phase === "lobby") this._broadcastLobbyIfLobby();
       else if (this.room.phase === "playing" && game && game.online) updateRosterStrip();
@@ -9911,7 +10109,7 @@ class OnlineRoom {
         updateRosterStrip();
       }
       if (this.room.phase === "playing" && this.hostGame && !this.hostGame.done.has(playerId)) this._commitAwayPlayer(playerId);
-      toast(`${p.name} left — their turns will be skipped, not replaced.`);
+      toast(`${p.name} left — cut from the rotation loop.`);
     }
     this.persistHost(true);
     uiOnlineStatus();
@@ -9943,8 +10141,9 @@ class OnlineRoom {
     this._clearHostGameTimers();
     this.hostGame = {
       id: uid("game"), date: Date.now(), players: this.room.players,
-      totalRounds, timerSec: rs.timer, vibe: rs.vibe, pack: rs.pack,
+      totalRounds, timerSec: rs.timer, gamemode: rs.gamemode || "classic", vibe: rs.vibe, pack: rs.pack,
       round: 0, books: this.room.players.map((p, i) => ({ id: `book_${i}_${p.id}`, ownerId: p.id, entries: [] })),
+      roundAssign: {},
       done: new Set(), drafts: new Map(), usedPrompts: new Set(),
       deadlineAt: 0, pausedRemaining: null, collecting: false,
       botTimers: [], awayTimers: new Map(), collectTimer: 0
@@ -9976,15 +10175,111 @@ class OnlineRoom {
     }
   }
 
-  _hostBookIndexFor(playerId, round) {
+  _isOutOfLoop(p) {
+    return !!(p && (p.left || p.awayOut));
+  }
+
+  _nextActiveClockwise(fromId, activeSet) {
     const players = this.hostGame.players, n = players.length;
+    const start = players.findIndex(p => p.id === fromId);
+    if (start < 0) return null;
+    for (let step = 1; step <= n; step++) {
+      const cand = players[(start + step) % n];
+      if (activeSet.has(cand.id)) return cand.id;
+    }
+    return null;
+  }
+
+  _hostComputeRoundAssign(round) {
+    const hg = this.hostGame;
+    if (!hg) return false;
+    if (!hg.roundAssign) hg.roundAssign = {};
+    const active = hg.players.filter(p => !this._isOutOfLoop(p));
+    if (!active.length) return false;
+    const activeSet = new Set(active.map(p => p.id));
+    const assign = {};
+    if (round === 1) {
+      for (const p of active) {
+        const bi = hg.books.findIndex(b => b.ownerId === p.id);
+        if (bi >= 0) assign[p.id] = bi;
+      }
+      hg.roundAssign[round] = assign;
+      return true;
+    }
+    const prevAssign = hg.roundAssign[round - 1] || {};
+    const prevHolderOfBook = new Map();
+    for (const [pid, bi] of Object.entries(prevAssign)) prevHolderOfBook.set(bi, pid);
+    if (!prevHolderOfBook.size) {
+      for (let i = 0; i < hg.books.length; i++) {
+        const p = hg.players[(i + round - 2) % hg.players.length];
+        if (p) prevHolderOfBook.set(i, p.id);
+      }
+    }
+    const activeBooks = active.map(p => hg.books.findIndex(b => b.ownerId === p.id)).filter(bi => bi >= 0);
+    const orderedBooks = activeBooks.slice().sort((a, b) => {
+      const ha = prevHolderOfBook.get(a), hb = prevHolderOfBook.get(b);
+      const aLeft = ha && !activeSet.has(ha) ? 0 : 1;
+      const bLeft = hb && !activeSet.has(hb) ? 0 : 1;
+      return aLeft - bLeft;
+    });
+    const usedPlayers = new Set();
+    const unplaced = [];
+    for (const bi of orderedBooks) {
+      const prevHolder = prevHolderOfBook.get(bi) || hg.books[bi].ownerId;
+      const target = this._nextActiveClockwise(prevHolder, activeSet);
+      if (target && !usedPlayers.has(target)) {
+        assign[target] = bi;
+        usedPlayers.add(target);
+      } else {
+        unplaced.push(bi);
+      }
+    }
+    const freePlayers = active.map(p => p.id).filter(pid => !usedPlayers.has(pid));
+    for (let i = 0; i < unplaced.length && i < freePlayers.length; i++) {
+      assign[freePlayers[i]] = unplaced[i];
+    }
+    hg.roundAssign[round] = assign;
+    return true;
+  }
+
+  _hostAssignedIds(round = null) {
+    const hg = this.hostGame;
+    if (!hg) return [];
+    const r = round == null ? hg.round : round;
+    const assign = hg.roundAssign && hg.roundAssign[r];
+    if (assign) return Object.keys(assign);
+    return hg.players.map(p => p.id);
+  }
+
+  _hostAllAssignedDone() {
+    const hg = this.hostGame;
+    if (!hg) return false;
+    const ids = this._hostAssignedIds(hg.round);
+    return ids.length > 0 && ids.every(id => hg.done.has(id));
+  }
+
+  _hostBookIndexFor(playerId, round) {
+    const hg = this.hostGame;
+    if (!hg) return -1;
+    const assign = hg.roundAssign && hg.roundAssign[round];
+    if (assign) return Object.prototype.hasOwnProperty.call(assign, playerId) ? assign[playerId] : -1;
+    const players = hg.players, n = players.length;
     const idx = players.findIndex(p => p.id === playerId);
     if (idx < 0) return -1;
     return ((idx - (round - 1)) % n + n) % n;
   }
 
   _hostActorFor(bookIdx, round) {
-    const players = this.hostGame.players;
+    const hg = this.hostGame;
+    if (!hg) return null;
+    const assign = hg.roundAssign && hg.roundAssign[round];
+    if (assign) {
+      for (const [pid, bi] of Object.entries(assign)) {
+        if (bi === bookIdx) return hg.players.find(p => p.id === pid) || null;
+      }
+      return null;
+    }
+    const players = hg.players;
     return players[(bookIdx + round - 1) % players.length];
   }
 
@@ -9997,6 +10292,7 @@ class OnlineRoom {
     hg.drafts = new Map();
     hg.collecting = false;
     hg.pausedRemaining = null;
+    if (!this._hostComputeRoundAssign(round)) { this._hostFinishGame(); return; }
     hg.deadlineAt = hg.timerSec ? Date.now() + hg.timerSec * 1000 : 0;
     this.room.round = round;
     this.room.doneIds = [];
@@ -10007,13 +10303,15 @@ class OnlineRoom {
     this.lastDraftJSON = "";
 
     const rng = mulberry32(hashStr(`${hg.id}:${round}`));
-    for (let i = 0; i < hg.books.length; i++) {
-      const actor = this._hostActorFor(i, round);
+    const assign = hg.roundAssign[round] || {};
+    for (const [pid, bi] of Object.entries(assign)) {
+      const actor = hg.players.find(p => p.id === pid);
+      if (!actor) continue;
       if (actor.bot) {
         const wait = (round === 1 ? 450 : 750) + rng() * (round === 1 ? 1200 : 2100);
         const timer = setTimeout(() => {
           if (this.hostGame !== hg || hg.round !== round || hg.collecting || hg.done.has(actor.id)) return;
-          const entry = buildBotEntry(hg, hg.books[i], i, round, actor);
+          const entry = buildBotEntry(hg, hg.books[bi], bi, round, actor);
           if (entry) this._hostCommit(actor.id, entry, { fromTimeout: false, silent: true });
         }, wait);
         hg.botTimers.push(timer);
@@ -10036,29 +10334,45 @@ class OnlineRoom {
   _viewFor(playerId) {
     const hg = this.hostGame;
     if (!hg) return null;
-    const bi = this._hostBookIndexFor(playerId, hg.round);
-    const book = hg.books[bi];
     const r = hg.round;
-    const done = hg.done.has(playerId);
+    const bi = this._hostBookIndexFor(playerId, r);
+    const book = bi >= 0 ? hg.books[bi] : null;
+    const done = bi < 0 || hg.done.has(playerId);
     const draft = hg.drafts.get(playerId);
     const ownEntry = done && book ? entryToWire(book.entries[r - 1]) : null;
+    const prev = book ? lastRealEntryInBook(book, r) : null;
+    const turnKind = book ? expectedTurnKindForBook(hg.gamemode, book, r) : roundKindForMode(hg.gamemode, r);
+    const ownChain = book && book.ownerId === playerId
+      ? book.entries.slice(0, Math.max(0, r - 1)).filter(e => e && !e.skipped).map(entryToWire)
+      : [];
     return {
       gameId: hg.id, date: hg.date, round: r, totalRounds: hg.totalRounds,
+      gamemode: hg.gamemode || "classic",
+      turnKind,
       bookIndex: bi, ownerId: book ? book.ownerId : "",
-      prevEntry: r > 1 && book ? entryToWire(book.entries[r - 2]) : null,
-      ownEntry, submitted: done,
-      ownChainSoFar: r > 1 && book && book.ownerId === playerId ? book.entries.slice(0, r - 1).map(entryToWire) : [],
+      prevEntry: prev ? entryToWire(prev) : null,
+      ownEntry, submitted: done, waitingMidRound: bi < 0,
+      ownChainSoFar: ownChain,
       draft: !done && draft ? entryToWire(draft) : null,
       collecting: !!hg.collecting
     };
   }
 
+  _hostTurnKindForPlayer(playerId, round) {
+    const hg = this.hostGame;
+    if (!hg) return "text";
+    const bi = this._hostBookIndexFor(playerId, round);
+    const book = bi >= 0 ? hg.books[bi] : null;
+    return book ? expectedTurnKindForBook(hg.gamemode, book, round) : roundKindForMode(hg.gamemode, round);
+  }
+
   _hostReceiveDraft(playerId, msg) {
     const hg = this.hostGame;
     if (!hg || this.room.phase !== "playing" || hg.collecting || +msg.round !== hg.round || hg.done.has(playerId)) return;
+    if (this._hostBookIndexFor(playerId, hg.round) < 0) return;
     if (!msg.entry || typeof msg.entry !== "object") return;
     const r = hg.round;
-    if (r % 2 === 1) {
+    if (this._hostTurnKindForPlayer(playerId, r) === "text") {
       const text = safePromptText(msg.entry.text);
       hg.drafts.set(playerId, { kind: "text", playerId, round: r, text });
     } else {
@@ -10073,11 +10387,12 @@ class OnlineRoom {
   _hostReceiveSubmit(playerId, msg) {
     const hg = this.hostGame;
     if (!hg || this.room.phase !== "playing" || +msg.round !== hg.round) return;
+    if (this._hostBookIndexFor(playerId, hg.round) < 0) { this.sendToPeer(playerId, { t: "submit-ack", round: hg.round }, true); return; }
     if (hg.done.has(playerId)) { this.sendToPeer(playerId, { t: "submit-ack", round: hg.round }, true); return; }
     if (hg.collecting) { this.sendToPeer(playerId, { t: "submit-ack", round: hg.round }, true); return; }
     const wire = entryToWire(msg.entry);
     if (!wire) { this.sendToPeer(playerId, { t: "submit-error", round: hg.round, message: "Malformed turn rejected." }, true); return; }
-    const expected = hg.round % 2 === 1 ? "text" : "drawing";
+    const expected = this._hostTurnKindForPlayer(playerId, hg.round);
     if (wire.kind !== expected) { this.sendToPeer(playerId, { t: "submit-error", round: hg.round, message: "Wrong turn type for this round." }, true); return; }
     if (wire.kind === "text" && !wire.text && !msg.auto) {
       this.sendToPeer(playerId, { t: "submit-error", round: hg.round, message: "Write a caption before sending." }, true); return;
@@ -10097,14 +10412,9 @@ class OnlineRoom {
     const bi = this._hostBookIndexFor(playerId, r);
     if (bi < 0) return false;
     const book = hg.books[bi];
-    const isText = r % 2 === 1;
+    const isText = expectedTurnKindForBook(hg.gamemode, book, r) === "text";
     let entry;
-    if (opts.skipped) {
-      // Internal host transition only: never accept this flag as a way to bypass submit validation.
-      entry = isText
-        ? { kind: "text", playerId, round: r, text: "", botMade: false, skipped: true }
-        : { kind: "drawing", playerId, round: r, actions: [], botMade: false, skipped: true };
-    } else if (isText) {
+    if (isText) {
       let text = safePromptText(wireEntry && wireEntry.text);
       let timedOut = false;
       if (!text) {
@@ -10127,14 +10437,14 @@ class OnlineRoom {
     hg.done.add(playerId);
     hg.drafts.delete(playerId);
     this._clearAwayTimer(playerId);
-    this.room.doneIds = hg.players.filter(p => hg.done.has(p.id)).map(p => p.id);
+    this.room.doneIds = this._hostAssignedIds(r).filter(id => hg.done.has(id));
     if (!opts.deferBroadcast) {
       const info = { t: "progress", round: r, doneIds: this.room.doneIds, deadlineAt: hg.deadlineAt, pausedRemaining: hg.pausedRemaining };
       this.broadcast(info, true);
       applyOnlineProgress(this._publicRoom());
       this.persistHost(!opts.silent);
     }
-    if (hg.done.size >= hg.players.length && !hg.collecting) this._hostCollectRound();
+    if (this._hostAllAssignedDone() && !hg.collecting) this._hostCollectRound();
     return true;
   }
 
@@ -10150,6 +10460,7 @@ class OnlineRoom {
   _scheduleAwaySkip(playerId, immediate = false) {
     const hg = this.hostGame;
     if (!hg || hg.collecting || hg.done.has(playerId) || hg.awayTimers.has(playerId)) return;
+    if (this._hostBookIndexFor(playerId, hg.round) < 0) return;
     const p = hg.players.find(x => x.id === playerId);
     if (!p || p.bot) return;
     const wait = immediate || p.left ? 0 : AWAY_GRACE_MS;
@@ -10170,18 +10481,34 @@ class OnlineRoom {
   _commitAwayPlayer(playerId, opts = {}) {
     const hg = this.hostGame;
     if (!hg || hg.done.has(playerId) || hg.collecting) return false;
-    // Preserve something the human actually made; never generate a bot prompt/drawing for them.
+    if (this._hostBookIndexFor(playerId, hg.round) < 0) return false;
+    // Preserve something the human actually made; otherwise cut this departed/away player out of the loop cleanly.
     const draft = this._draftOrNull(playerId);
     if (draft) return this._hostCommit(playerId, draft, { fromTimeout: true, silent: !!opts.silent });
-    return this._hostCommit(playerId, null, { fromTimeout: true, skipped: true, silent: !!opts.silent });
+    const p = hg.players.find(x => x.id === playerId);
+    if (p && !p.left) p.awayOut = true;
+    hg.done.add(playerId);
+    hg.drafts.delete(playerId);
+    this._clearAwayTimer(playerId);
+    this.room.doneIds = this._hostAssignedIds(hg.round).filter(id => hg.done.has(id));
+    if (!opts.deferBroadcast) {
+      const info = { t: "progress", round: hg.round, doneIds: this.room.doneIds, deadlineAt: hg.deadlineAt, pausedRemaining: hg.pausedRemaining };
+      this.broadcast(info, true);
+      applyOnlineProgress(this._publicRoom());
+      this.persistHost(!opts.silent);
+    }
+    if (this._hostAllAssignedDone() && !hg.collecting) this._hostCollectRound();
+    return true;
   }
 
   _hostExpireRoundIfNeeded() {
     const hg = this.hostGame;
     if (!hg || this.room.phase !== "playing" || hg.collecting || !hg.deadlineAt || hg.pausedRemaining != null) return;
     if (Date.now() < hg.deadlineAt + 220) return;
-    for (const p of hg.players) {
-      if (hg.done.has(p.id)) continue;
+    for (const pid of this._hostAssignedIds(hg.round)) {
+      if (hg.done.has(pid)) continue;
+      const p = hg.players.find(x => x.id === pid);
+      if (!p) continue;
       const rec = !p.bot && p.id !== this.myId ? this.peers.get(p.id) : null;
       if (!p.bot && p.id !== this.myId && (p.left || !rec || !rec.connected)) {
         this._commitAwayPlayer(p.id, { silent: true });
@@ -10189,7 +10516,7 @@ class OnlineRoom {
       }
       const draft = this._draftOrNull(p.id);
       if (draft) this._hostCommit(p.id, draft, { fromTimeout: true, silent: true });
-      else this._hostCommit(p.id, hg.round % 2 ? { kind: "text", text: "" } : { kind: "drawing", actions: [] }, { fromTimeout: true, silent: true });
+      else this._hostCommit(p.id, this._hostTurnKindForPlayer(p.id, hg.round) === "text" ? { kind: "text", text: "" } : { kind: "drawing", actions: [] }, { fromTimeout: true, silent: true });
     }
   }
 
@@ -10222,11 +10549,14 @@ class OnlineRoom {
     this.room.presentation = { gameId: hg.id, pos: -1 };
     this.room.rev++;
     this.status = "recap";
+    const compactBooks = hg.books
+      .map(b => ({ ownerId: b.ownerId, entries: b.entries.map(entryToWire).filter(e => e && !e.skipped) }))
+      .filter(b => b.entries.length > 0);
     this.lastRecapWire = {
       id: hg.id, code: this.code, date: hg.date, totalRounds: hg.totalRounds,
-      timerSec: hg.timerSec, vibe: hg.vibe, pack: hg.pack,
+      timerSec: hg.timerSec, gamemode: hg.gamemode || "classic", vibe: hg.vibe, pack: hg.pack,
       players: this._publicRoom().players,
-      books: hg.books.map(b => ({ ownerId: b.ownerId, entries: b.entries.map(entryToWire).filter(Boolean) }))
+      books: compactBooks.length ? compactBooks : hg.books.map(b => ({ ownerId: b.ownerId, entries: b.entries.map(entryToWire).filter(Boolean) }))
     };
     this.persistHost(true);
     this.broadcast({ t: "game-over", room: this._publicRoom(), recap: this.lastRecapWire }, true);
@@ -10293,7 +10623,8 @@ class OnlineRoom {
   buildLocalWireEntry(auto) {
     if (!game || !this.room) return null;
     const r = game.round;
-    if (r % 2 === 1) {
+    const kind = (game.online && game.turnKind) || roundKindForMode(game.gamemode, r);
+    if (kind === "text") {
       const input = document.getElementById("turnText");
       const text = input ? safePromptText(input.value) : "";
       if (!text && !auto) return null;
@@ -10308,10 +10639,11 @@ class OnlineRoom {
   submitLocalTurn(auto = false) {
     if (!game || !this.room || game.phase !== "turn" || game.turnSubmitted) return false;
     const r = game.round;
+    const kind = (game.online && game.turnKind) || roundKindForMode(game.gamemode, r);
     const built = this.buildLocalWireEntry(auto);
     if (!built) {
       SFX.play("error");
-      if (r % 2 === 1) {
+      if (kind === "text") {
         toast(r === 1 ? "Write a sentence first — or tap one of the prompt sparks." : "Give the drawing your best caption first.", true);
         const input = document.getElementById("turnText");
         if (input) { input.classList.remove("shake"); void input.offsetWidth; input.classList.add("shake"); input.focus(); }
@@ -10368,7 +10700,8 @@ class OnlineRoom {
     if (!force && now - this.lastDraftAt < 2200) return;
     let wire = null;
     try {
-      if (game.round % 2 === 1) {
+      const kind = (game.online && game.turnKind) || roundKindForMode(game.gamemode, game.round);
+      if (kind === "text") {
         const input = document.getElementById("turnText");
         if (!input || !input.value.trim()) return;
         wire = { kind: "text", round: game.round, text: safePromptText(input.value) };
@@ -10497,7 +10830,7 @@ class OnlineRoom {
   _captureHostOwnDraft(hg) {
     if (!hg || !game || !game.online || game.id !== hg.id || game.round !== hg.round || game.phase !== "turn" || game.turnSubmitted || hg.done.has(this.myId)) return null;
     try {
-      if (hg.round % 2 === 1) {
+      if (this._hostTurnKindForPlayer(this.myId, hg.round) === "text") {
         const input = document.getElementById("turnText");
         const text = input ? safePromptText(input.value) : "";
         return text ? { kind: "text", round: hg.round, text } : null;
@@ -10523,11 +10856,13 @@ class OnlineRoom {
       room: this._publicRoom(),
       peers: Array.from(this.peers.values()).map(r => ({ playerId: r.playerId, peerId: r.lastPeerId || r.peerId || "", token: r.token, pairSecret: r.pairSecret, relayUrl: r.relayUrl || "" })),
       hostGame: hg ? {
-        id: hg.id, date: hg.date, totalRounds: hg.totalRounds, timerSec: hg.timerSec, vibe: hg.vibe, pack: hg.pack,
+        id: hg.id, date: hg.date, totalRounds: hg.totalRounds, timerSec: hg.timerSec, gamemode: hg.gamemode || "classic", vibe: hg.vibe, pack: hg.pack,
         round: hg.round,
         books: hg.books.map(b => ({ id: b.id, ownerId: b.ownerId, entries: b.entries.map(e => {
           const w = entryToWire(e); if (w) w.playerId = e.playerId; return w;
         }).filter(Boolean) })),
+        roundAssign: hg.roundAssign || {},
+        awayOutIds: hg.players.filter(p => p.awayOut).map(p => p.id),
         doneIds: Array.from(hg.done),
         drafts: Array.from(hg.drafts.entries()).map(([pid, d]) => [pid, entryToWire(d)]),
         usedPrompts: Array.from(hg.usedPrompts || []),
@@ -10646,20 +10981,29 @@ class OnlineRoom {
       if (this.room.phase === "playing" && s.hostGame) {
         const sh = s.hostGame;
         const validIds = new Set(this.room.players.map(p => p.id));
+        const awayOutSet = new Set(Array.isArray(sh.awayOutIds) ? sh.awayOutIds : []);
+        for (const p of this.room.players) if (awayOutSet.has(p.id)) p.awayOut = true;
         const books = this.room.players.map((p, i) => {
           const raw = (sh.books || [])[i] || {};
-          const entries = (raw.entries || []).slice(0, 12).map((e, idx) => {
-            const actor = this.room.players[(i + idx) % this.room.players.length];
-            return entryFromWire(e, validIds.has(e.playerId) ? e.playerId : actor.id, idx + 1);
-          }).filter(Boolean);
+          const entries = [];
+          for (let idx = 0; idx < (raw.entries || []).slice(0, 12).length; idx++) {
+            const e = raw.entries[idx];
+            if (!e) continue;
+            const er = clamp(+e.round || (idx + 1), 1, 12);
+            const actor = this.room.players[(i + er - 1) % this.room.players.length];
+            const built = entryFromWire(e, validIds.has(e.playerId) ? e.playerId : actor.id, er);
+            if (built) entries[er - 1] = built;
+          }
           return { id: raw.id || `book_${i}_${p.id}`, ownerId: p.id, entries };
         });
         this.hostGame = {
           id: String(sh.id || uid("game")), date: +sh.date || Date.now(), players: this.room.players,
           totalRounds: clamp(+sh.totalRounds || this.room.totalRounds || 4, 3, 12),
           timerSec: VALID_TIMERS.includes(+sh.timerSec) ? +sh.timerSec : this.room.settings.timer,
+          gamemode: VALID_GAMEMODES.includes(sh.gamemode) ? sh.gamemode : this.room.settings.gamemode,
           vibe: this.room.settings.vibe, pack: this.room.settings.pack,
           round: clamp(+sh.round || 1, 1, 12), books,
+          roundAssign: sh.roundAssign && typeof sh.roundAssign === "object" ? sh.roundAssign : {},
           done: new Set((sh.doneIds || []).filter(id => validIds.has(id))),
           drafts: new Map((sh.drafts || []).filter(([pid]) => validIds.has(pid)).map(([pid, d]) => [pid, entryFromWire(d, pid, +sh.round || 1)]).filter(([, d]) => !!d)),
           usedPrompts: new Set(sh.usedPrompts || []),
@@ -10671,7 +11015,7 @@ class OnlineRoom {
           const own = entryFromWire(s.hostDraft, this.myId, this.hostGame.round);
           if (own) this.hostGame.drafts.set(this.myId, own);
         }
-        this.room.doneIds = this.room.players.filter(p => this.hostGame.done.has(p.id)).map(p => p.id);
+        this.room.doneIds = this._hostAssignedIds(this.hostGame.round).filter(id => this.hostGame.done.has(id));
       } else if (this.room.phase === "playing") {
         this.room.phase = "lobby";
       }
@@ -10697,7 +11041,7 @@ class OnlineRoom {
             // Schedule not-yet-done bots in both timed and relaxed (deadlineAt === 0) games; humans re-sync or use draft/deadline recovery.
             for (let i = 0; i < hg.books.length; i++) {
               const actor = this._hostActorFor(i, hg.round);
-              if (!actor.bot || hg.done.has(actor.id)) continue;
+              if (!actor || !actor.bot || hg.done.has(actor.id)) continue;
               const bi = i, r = hg.round;
               const t = setTimeout(() => {
                 if (this.hostGame !== hg || hg.collecting || hg.done.has(actor.id)) return;
@@ -10826,6 +11170,7 @@ function loadProfile() {
 }
 function loadSettings() {
   const raw = store.get(KEYS.settings, {});
+  const gamemode = raw && VALID_GAMEMODES.includes(raw.gamemode) ? raw.gamemode : "classic";
   const timer = raw && VALID_TIMERS.includes(+raw.timer) ? +raw.timer : 30;
   const turns = raw && VALID_TURNS.includes(String(raw.turns)) ? String(raw.turns) : "auto";
   const vibe = raw && VALID_VIBES.includes(raw.vibe) ? raw.vibe : "classic";
@@ -10836,7 +11181,7 @@ function loadSettings() {
   const humanCount = clamp(raw && +raw.humanCount || 4, 2, 12);
   const passBotCount = clamp(raw ? +raw.passBotCount || 0 : 0, 0, Math.min(5, 12 - humanCount));
   const relay = raw && typeof raw.relay === "string" ? raw.relay.slice(0, 220) : "auto";
-  return { timer, turns, vibe, pack, mode, sound, botCount, humanCount, passBotCount, relay };
+  return { gamemode, timer, turns, vibe, pack, mode, sound, botCount, humanCount, passBotCount, relay };
 }
 
 let profile = loadProfile();
@@ -11018,6 +11363,14 @@ function renderHome() {
           </div>
         </div>` : ""}
         `}
+
+        <div class="field-group">
+          <span class="field-label">Game mode</span>
+          <div class="pill-row" role="group" aria-label="Game mode">
+            ${VALID_GAMEMODES.map(gm => `<button type="button" class="choice-pill ${settings.gamemode === gm ? "active" : ""}" data-action="set-gamemode" data-value="${gm}" aria-pressed="${settings.gamemode === gm}">${esc(gamemodeLabel(gm))}</button>`).join("")}
+          </div>
+          <p class="mode-desc">${esc(gamemodeDesc(settings.gamemode))}</p>
+        </div>
 
         <div class="field-group">
           <span class="field-label">Round timer <span class="tiny muted">(30s matches the original)</span></span>
@@ -11294,6 +11647,11 @@ function renderLobby() {
       </div>
 
       <div class="subpanel" style="margin-top:18px">
+        <div style="margin-bottom:14px">
+          <span class="field-label">Game mode</span>
+          <div class="pill-row">${VALID_GAMEMODES.map(gm => `<button type="button" class="choice-pill ${settings.gamemode === gm ? "active" : ""}" data-action="set-gamemode" data-value="${gm}" aria-pressed="${settings.gamemode === gm}">${esc(gamemodeLabel(gm))}</button>`).join("")}</div>
+          <p class="mode-desc">${esc(gamemodeDesc(settings.gamemode))}</p>
+        </div>
         <div class="row wrap" style="justify-content:space-between;gap:16px">
           <div>
             <span class="field-label">Timer</span>
@@ -11316,7 +11674,7 @@ function renderLobby() {
 
       <div class="lobby-bottom">
         <div class="small muted">
-          <strong style="color:var(--text)">How books move:</strong> Everyone starts a chain with a sentence. Each round, chains pass one seat clockwise, alternating <strong>draw</strong> and <strong>describe</strong>.<br>
+          <strong style="color:var(--text)">${esc(gamemodeLabel(settings.gamemode))} mode:</strong> ${esc(gamemodeDesc(settings.gamemode))}<br>
           <span class="tiny">${lobby.mode === "pass" || humanCount > 1 ? "A privacy screen appears before every local player's turn. " : ""}Local session only — no network connection is used.</span>
         </div>
         <button class="btn btn-primary btn-lg" type="button" data-action="start-game">${icon("play")} Start game ${icon("arrow")}</button>
@@ -11472,6 +11830,11 @@ function renderOnlineLobby() {
       </div>
 
       <div class="subpanel" style="margin-top:18px">
+        <div style="margin-bottom:14px">
+          <span class="field-label">Game mode</span>
+          <div class="pill-row">${VALID_GAMEMODES.map(gm => `<button type="button" class="choice-pill ${(room.settings.gamemode || "classic") === gm ? "active" : ""}" data-action="set-gamemode" data-value="${gm}" aria-pressed="${(room.settings.gamemode || "classic") === gm}" ${dis}>${esc(gamemodeLabel(gm))}</button>`).join("")}</div>
+          <p class="mode-desc">${esc(gamemodeDesc(room.settings.gamemode || "classic"))}</p>
+        </div>
         <div class="row wrap" style="justify-content:space-between;gap:16px">
           <div>
             <span class="field-label">Timer</span>
@@ -11495,7 +11858,7 @@ function renderOnlineLobby() {
 
       <div class="lobby-bottom">
         <div class="small muted">
-          <strong style="color:var(--text)">Simultaneous turns:</strong> Everyone writes an opening prompt, then all books rotate one seat clockwise each round — draw, describe, repeat. You only see the step passed to you.<br>
+          <strong style="color:var(--text)">${esc(gamemodeLabel(room.settings.gamemode || "classic"))} mode:</strong> ${esc(gamemodeDesc(room.settings.gamemode || "classic"))}<br>
           <span class="tiny">Playing as <strong style="color:var(--text)">${esc(me ? me.name : profile.name)}</strong> · Drafts auto-checkpoint so timeouts &amp; brief dropouts keep partial work.</span>
         </div>
         ${isHost
@@ -11539,6 +11902,7 @@ function clearAsync() {
     game.transitionTimers = [];
   }
   if (recap && recap.autoTimer) { clearInterval(recap.autoTimer); recap.autoTimer = 0; }
+  if (recap && recap.flipTimer) { clearInterval(recap.flipTimer); recap.flipTimer = 0; }
 }
 
 function normalizePlayersForGame(rawPlayers) {
@@ -11581,6 +11945,7 @@ function startGame(fromPlayers = null) {
     code: lobby ? lobby.code : randomCode(),
     date: Date.now(),
     mode: lobby ? lobby.mode : settings.mode,
+    gamemode: settings.gamemode || "classic",
     players,
     totalRounds: resolvedRounds(players.length),
     timerSec: settings.timer,
@@ -11686,6 +12051,31 @@ function prepareHumanTurn() {
   }
 }
 
+function mountEditorForCurrentTurn(draft = null) {
+  const canvas = document.getElementById("drawCanvas");
+  if (!canvas || !game) return;
+  const r = game.round;
+  const mode = game.gamemode || "classic";
+  const book = game.books && game.activeBookIndex >= 0 ? game.books[game.activeBookIndex] : null;
+  const prev = game.online && game.prevEntry !== undefined ? game.prevEntry : (r > 1 && book ? lastRealEntryInBook(book, r) : null);
+  const baseActions = (mode === "complement" && prev && prev.kind === "drawing" && !prev.skipped && Array.isArray(prev.actions))
+    ? prev.actions : [];
+  editor = new DrawingEditor(canvas, {
+    onChange: syncEditorUI,
+    blind: mode === "secret",
+    baseActions,
+    cursorEl: document.getElementById("canvasCursor"),
+    stageEl: document.getElementById("canvasStage")
+  });
+  if (draft && draft.kind === "drawing" && Array.isArray(draft.actions) && draft.actions.length) {
+    let loadList = sanitizeActions(draft.actions);
+    if (baseActions.length && loadList.length >= baseActions.length) {
+      loadList = loadList.slice(baseActions.length);
+    }
+    editor.loadActions(loadList);
+  }
+}
+
 function activateHumanTurn() {
   if (!game) return;
   closeModal(false);
@@ -11693,9 +12083,8 @@ function activateHumanTurn() {
   game.turnSubmitted = false;
   renderGame();
   scrollTop();
-  if (game.round % 2 === 0) {
-    const canvas = document.getElementById("drawCanvas");
-    if (canvas) editor = new DrawingEditor(canvas, { onChange: syncEditorUI });
+  if (roundKindForMode(game.gamemode, game.round) === "drawing") {
+    mountEditorForCurrentTurn(null);
   } else {
     updateCharCount();
     const input = document.getElementById("turnText");
@@ -11719,14 +12108,20 @@ function renderTimerWidget() {
 
 function rosterStripHTML() {
   if (!game) return "";
+  const isDraw = ((game.online && game.turnKind) || roundKindForMode(game.gamemode, game.round)) === "drawing";
   return game.players.map(p => {
+    if (p.left) {
+      return `<span class="status-chip away" data-chip-player="${esc(p.id)}" title="${esc(p.name)}: left — cut from the loop">
+        ${avatarDisc(p.avatar, "sm")}<span>${esc(p.name)}</span><span class="status-mark">${icon("wifiOff")}</span>
+      </span>`;
+    }
     const done = game.doneSet.has(p.id) || game.botDoneSet.has(p.id);
-    const away = !!(game.online && !p.bot && (p.left || !online.peerInfo(p.id).connected));
+    const away = !!(game.online && !p.bot && !online.peerInfo(p.id).connected);
     const active = p.id === game.activePlayerId && game.phase === "turn" && (game.online ? !game.turnSubmitted : true);
     const next = !game.online && p.id === game.activePlayerId && game.phase === "handoff";
-    const mark = done ? icon("check") : away ? icon("wifiOff") : active ? icon(game.round % 2 ? "pencil" : "palette") : next ? icon("arrow") : p.bot ? icon("bot") : `<span style="opacity:.6">·</span>`;
+    const mark = done ? icon("check") : away ? icon("wifiOff") : active ? icon(isDraw ? "palette" : "pencil") : next ? icon("arrow") : p.bot ? icon("bot") : `<span style="opacity:.6">·</span>`;
     const youTag = game.online && p.id === online.myId ? " · you" : "";
-    const status = done ? `finished this round${youTag}` : p.left ? "left — turns skipped, not replaced" : away ? `reconnecting — turn skips if away${youTag}` : active ? `taking your turn` : next ? "next up" : `working${youTag}`;
+    const status = done ? `finished this round${youTag}` : away ? `reconnecting — cut from loop if away${youTag}` : active ? `taking your turn` : next ? "next up" : `working${youTag}`;
     return `<span class="status-chip ${done ? "done" : active || next ? "active" : ""} ${away && !done ? "away" : ""}" data-chip-player="${esc(p.id)}" title="${esc(p.name)}: ${status}">
       ${avatarDisc(p.avatar, "sm")}<span>${esc(p.name)}</span><span class="status-mark">${mark}</span>
     </span>`;
@@ -11739,16 +12134,21 @@ function updateRosterStrip() {
 
 function renderHUD() {
   const r = game.round, total = game.totalRounds;
-  const isDraw = r % 2 === 0;
+  const gm = game.gamemode || "classic";
+  const isDraw = ((game.online && game.turnKind) || roundKindForMode(gm, r)) === "drawing";
   const active = playerInGame(game.activePlayerId) || game.players[0];
-  const activeBook = game.books && game.books[game.activeBookIndex];
-  const previous = r > 1 && activeBook ? activeBook.entries[r - 2] : null;
-  const freshStart = !!(game.online && previous && previous.skipped);
-  const dots = Array.from({ length: total }, (_, i) => `<span class="round-dot ${i + 1 < r ? "done" : i + 1 === r ? "now" : ""}" title="Round ${i + 1}: ${i % 2 ? "Draw" : "Write"}"></span>`).join("");
+  const activeBook = game.books && game.activeBookIndex >= 0 ? game.books[game.activeBookIndex] : null;
+  const previous = game.online && game.prevEntry !== undefined ? game.prevEntry : (r > 1 && activeBook ? lastRealEntryInBook(activeBook, r) : null);
+  const freshStart = !previous || !!(game.online && previous.skipped);
+  const dots = Array.from({ length: total }, (_, i) => {
+    const k = roundKindForMode(gm, i + 1) === "drawing" ? "Draw" : "Write";
+    return `<span class="round-dot ${i + 1 < r ? "done" : i + 1 === r ? "now" : ""}" title="Round ${i + 1}: ${k}"></span>`;
+  }).join("");
   return `<div class="game-hud">
     <div class="hud-left">
       <span class="round-pill">Round ${r} <span class="muted">/ ${total}</span></span>
-      <span class="badge ${isDraw ? "badge-amber" : ""}">${isDraw ? icon("pencil") + " Draw" : icon("text") + (r === 1 || freshStart ? " Prompt" : " Describe")}</span>
+      ${gm !== "classic" ? `<span class="badge badge-purple">${esc(gamemodeLabel(gm))}</span>` : ""}
+      <span class="badge ${isDraw ? "badge-amber" : ""}">${isDraw ? icon("pencil") + " Draw" : icon("text") + (freshStart ? " Prompt" : " Describe")}</span>
       <div class="round-stepper" aria-label="Round ${r} of ${total}">${dots}</div>
     </div>
     <div class="hud-right">
@@ -11764,14 +12164,21 @@ function renderGame() {
   screen = "game";
   renderTopbar();
   const r = game.round;
+  const gm = game.gamemode || "classic";
   const active = playerInGame(game.activePlayerId) || game.players[0];
-  const isDraw = r % 2 === 0;
-  const book = game.books[game.activeBookIndex];
-  const prev = r > 1 && book ? book.entries[r - 2] : null;
+  const isDraw = ((game.online && game.turnKind) || roundKindForMode(gm, r)) === "drawing";
+  const book = game.activeBookIndex >= 0 ? game.books[game.activeBookIndex] : null;
+  const prev = game.online && game.prevEntry !== undefined ? game.prevEntry : (r > 1 && book ? lastRealEntryInBook(book, r) : null);
   const freshStart = !!(game.online && prev && prev.skipped);
 
   if (game.phase === "handoff") {
-    const task = r === 1 ? "You'll write an opening prompt." : isDraw ? "You'll draw the previous player's sentence." : "You'll describe the previous player's drawing.";
+    const task = !isDraw
+      ? (!prev ? "You'll write an opening prompt." : "You'll describe the previous player's drawing.")
+      : !prev
+        ? "You'll draw an opening scene to start this chain."
+        : prev.kind === "drawing"
+          ? (gm === "animation" ? "You'll draw the next animation frame." : gm === "complement" ? "You'll add onto the shared canvas." : "You'll redraw the previous player's drawing.")
+          : "You'll draw the previous player's sentence.";
     screenEl.innerHTML = `<div class="game-wrap">
       ${renderHUD()}
       <section class="panel handoff-card" aria-labelledby="handoffTitle">
@@ -11789,19 +12196,18 @@ function renderGame() {
   }
 
   if (game.online && game.phase === "waiting") {
-    const doneCount = game.players.filter(p => game.doneSet.has(p.id)).length;
     const mine = book && book.entries[r - 1];
     screenEl.innerHTML = `<div class="game-wrap">
       <div id="onlineAlert">${onlineAlertHTML()}</div>
       ${renderHUD()}
       <section class="panel waiting-card" aria-labelledby="waitingTitle">
-        <span class="badge badge-green">${icon("check")} Sent for round ${r}</span>
-        <h1 id="waitingTitle" style="margin:10px 0 6px">${isDraw ? "Masterpiece dispatched!" : r === 1 ? "Your chain is off!" : "Caption dispatched!"}</h1>
-        <p class="muted small" id="waitingDetail" style="margin:0 0 14px">${onlineWaitingDetailHTML()}</p>
+        <span class="badge badge-green">${icon("check")} ${game.waitingMidRound ? `Rejoined in round ${r}` : `Sent for round ${r}`}</span>
+        <h1 id="waitingTitle" style="margin:10px 0 6px">${game.waitingMidRound ? "Back in the room!" : isDraw ? "Masterpiece dispatched!" : !prev ? "Your chain is off!" : "Caption dispatched!"}</h1>
+        <p class="muted small" id="waitingDetail" style="margin:0 0 14px">${game.waitingMidRound ? "This round is already underway — you'll jump back into the loop on the next round." : onlineWaitingDetailHTML()}</p>
         ${mine && mine.kind === "text" ? `<div class="prompt-banner mine-preview"><div class="row" style="align-items:flex-start"><span style="color:var(--amber)">${icon("quote")}</span><p>${esc(mine.text)}</p></div></div>` : ""}
         ${mine && mine.kind === "drawing" ? `<div class="mine-drawing-preview">${safeImageSrc(mine.img) ? `<img src="${mine.img}" alt="Your submitted drawing">` : ""}</div>` : ""}
         <div class="collect-list" id="collectList">${collectListHTML()}</div>
-        <p class="tiny muted" style="margin:12px 0 0" id="waitingAck">${onlineWaitingAckHTML()}</p>
+        <p class="tiny muted" style="margin:12px 0 0" id="waitingAck">${game.waitingMidRound ? "Waiting for the remaining players to finish this round." : onlineWaitingAckHTML()}</p>
       </section>
     </div>`;
     updateTimerDOM(online.roomRemainingMs());
@@ -11825,27 +12231,70 @@ function renderGame() {
   }
 
   if (isDraw) {
+    const prevIsDrawing = !freshStart && !!prev && prev.kind === "drawing";
+    const freeDraw = freshStart || !prev;
+    const prevImg = prevIsDrawing ? safeImageSrc(prev.img) : "";
+    let kickerText = "Draw this prompt";
+    let titleText = `Bring it to life, ${esc(active.name)}`;
+    let bannerHTML = "";
+    let refHTML = "";
+    let modeBadge = gm === "secret" ? "Blind ink · strokes vanish when lifted" : "No words needed · doodles encouraged";
+
+    if (freeDraw) {
+      kickerText = freshStart ? "Previous turn skipped" : gm === "animation" ? "Animation · Frame 1" : gm === "complement" ? "Add-On · Base canvas" : "Start the drawing chain";
+      titleText = `Free choice, ${esc(active.name)}!`;
+      const msg = freshStart
+        ? "The previous player was away, so this page is yours: draw anything you like!"
+        : gm === "animation"
+          ? "Draw the opening frame of an animation — the next player will animate it!"
+          : gm === "complement"
+            ? "Draw a starting doodle — everyone else will add onto this same canvas!"
+            : "Draw anything you like to kick off this visual telephone chain!";
+      bannerHTML = `<div class="prompt-banner"><div class="row" style="align-items:flex-start"><span style="color:var(--amber);margin-top:2px">${icon("spark")}</span><p>${msg}</p></div></div>`;
+    } else if (prevIsDrawing) {
+      if (gm === "animation") {
+        kickerText = `Animation · Frame ${r}`;
+        titleText = `Draw the next frame, ${esc(active.name)}`;
+        bannerHTML = `<div class="prompt-banner"><div class="row" style="align-items:flex-start"><span style="color:var(--amber);margin-top:2px">${icon("play")}</span><p>A faint onion-skin ghost of the previous frame is shown below — shift things slightly to animate!</p></div></div>`;
+        modeBadge = "Onion skin on · draw the next frame";
+      } else if (gm === "complement") {
+        kickerText = `Add-On · Round ${r}`;
+        titleText = `Add onto the canvas, ${esc(active.name)}`;
+        bannerHTML = `<div class="prompt-banner"><div class="row" style="align-items:flex-start"><span style="color:var(--amber);margin-top:2px">${icon("plus")}</span><p>The group's canvas is loaded below — add a new character, prop, or twist onto it!</p></div></div>`;
+        modeBadge = "Previous art locked · add your doodles";
+      } else {
+        kickerText = "Redraw this picture";
+        titleText = `Copy &amp; reinterpret, ${esc(active.name)}`;
+        bannerHTML = `<div class="prompt-banner"><div class="row" style="align-items:flex-start"><span style="color:var(--amber);margin-top:2px">${icon("palette")}</span><p>Draw your own version of the picture below for the next player!</p></div></div>`;
+        if (prevImg) refHTML = `<div class="previous-drawing compact-ref"><img src="${prevImg}" alt="Previous player's drawing to redraw"></div>`;
+      }
+    } else {
+      bannerHTML = `<div class="prompt-banner"><div class="row" style="align-items:flex-start"><span style="color:var(--amber);margin-top:2px">${icon("quote")}</span><p>${esc(prev && prev.text || "A mysterious missing prompt dancing in the park")}</p></div></div>`;
+    }
+
+    const onionImgHTML = gm === "animation" && prevIsDrawing && prevImg
+      ? `<img class="canvas-onion" src="${prevImg}" alt="" aria-hidden="true">`
+      : "";
+
     screenEl.innerHTML = `<div class="game-wrap">
       ${game.online ? `<div id="onlineAlert">${onlineAlertHTML()}</div>` : ""}
       ${renderHUD()}
       <section class="panel turn-card" aria-labelledby="turnTitle">
         <div class="turn-head">
           <div>
-            <p class="kicker">${freshStart ? "Previous prompt skipped" : "Draw this prompt"}</p>
-            <h1 id="turnTitle">${freshStart ? `Free choice, ${esc(active.name)}!` : `Bring it to life, ${esc(active.name)}`}</h1>
+            <p class="kicker">${kickerText}</p>
+            <h1 id="turnTitle">${titleText}</h1>
           </div>
-          <span class="badge">No words needed · doodles encouraged</span>
+          <span class="badge ${gm === "secret" ? "badge-purple" : ""}">${modeBadge}</span>
         </div>
-        <div class="prompt-banner">
-          <div class="row" style="align-items:flex-start">
-            <span style="color:var(--amber);margin-top:2px">${icon(freshStart ? "spark" : "quote")}</span>
-            <p>${freshStart ? "The previous player was away, so this page is yours: draw anything you like!" : esc(prev && prev.text || "A mysterious missing prompt dancing in the park")}</p>
-          </div>
-        </div>
+        ${bannerHTML}
+        ${refHTML}
         <div class="editor-grid">
           <div class="canvas-column">
             <div class="canvas-stage" id="canvasStage">
+              ${onionImgHTML}
               <canvas id="drawCanvas" width="${W}" height="${H}" tabindex="0" aria-label="Drawing canvas. Use mouse, touch or stylus to draw."></canvas>
+              <div class="canvas-cursor hidden" id="canvasCursor" aria-hidden="true"></div>
             </div>
             <div class="canvas-hint">
               <span id="inkStatus">Blank canvas · make your mark</span>
@@ -11896,7 +12345,7 @@ function renderGame() {
       </section>
     </div>`;
   } else {
-    const opening = r === 1;
+    const opening = !prev && !freshStart;
     const promptTurn = opening || freshStart;
     const ideas = promptTurn ? getPromptIdeas(game.pack, 3, ideaSeed) : [];
     const img = !freshStart && prev && safeImageSrc(prev.img);
@@ -11929,7 +12378,7 @@ function renderGame() {
 
 function collectListHTML() {
   if (!game) return "";
-  return game.players.map(p => {
+  return game.players.filter(p => !p.left).map(p => {
     const done = game.doneSet.has(p.id) || game.botDoneSet.has(p.id);
     return `<div class="collect-row">${avatarDisc(p.avatar, "sm")}<span class="grow">${esc(p.name)}</span>${done ? `<span class="badge badge-green">${icon("check")} Book sent</span>` : `<span class="badge">${icon("clock")} Finishing…</span>`}</div>`;
   }).join("");
@@ -11962,7 +12411,10 @@ function syncEditorUI(s) {
   if (clear) clear.disabled = !s.canUndo;
   if (done) done.disabled = !s.hasInk;
   const ink = document.getElementById("inkStatus");
-  if (ink) ink.textContent = s.visibleCount ? `${s.visibleCount} mark${s.visibleCount === 1 ? "" : "s"} on canvas${s.tool === "eraser" ? " · erasing" : ""}` : "Blank canvas · make your mark";
+  if (ink) {
+    if (editor && editor.blind) ink.textContent = s.visibleCount ? `Blind ink · ${s.visibleCount} hidden mark${s.visibleCount === 1 ? "" : "s"}` : "Blind ink · strokes vanish when lifted";
+    else ink.textContent = s.visibleCount ? `${s.visibleCount} mark${s.visibleCount === 1 ? "" : "s"} on canvas${s.tool === "eraser" ? " · erasing" : ""}` : "Blank canvas · make your mark";
+  }
   if (game && game.online && s.totalCount > 0 && online.active) online.sendDraft(false);
 }
 
@@ -12050,7 +12502,7 @@ function submitTurn(auto = false) {
   const g = game, r = g.round, playerId = g.activePlayerId, book = g.books[g.activeBookIndex];
   if (!book) return;
   let entry;
-  if (r % 2 === 1) {
+  if (roundKindForMode(g.gamemode, r) === "text") {
     const input = document.getElementById("turnText");
     let text = input ? input.value.replace(/\s+/g, " ").trim() : "";
     if (!text && !auto) {
@@ -12091,21 +12543,29 @@ function submitTurn(auto = false) {
 }
 
 function buildBotEntry(gLike, book, bookIdx, round, actorOverride = null) {
-  if (!gLike || !book || book.entries.length >= round) return null;
+  if (!gLike || !book || book.entries[round - 1]) return null;
   const actor = actorOverride || gLike.players[(bookIdx + round - 1) % gLike.players.length];
   if (!actor || !actor.bot) return null;
+  const mode = gLike.gamemode || "classic";
+  const prev = lastRealEntryInBook(book, round);
+  const kind = expectedTurnKindForBook(mode, book, round);
   try {
-    if (round === 1) {
+    if (!prev) {
       const seed = hashStr(`${gLike.id}:${bookIdx}:${actor.id}`);
       const opening = botOpeningPrompt(actor, gLike.pack, gLike.usedPrompts, seed);
+      if (kind === "drawing") return botDrawEntry({ text: opening.text }, actor, book.id, round);
       return { kind: "text", playerId: actor.id, round, text: opening.text, botMade: true };
     }
-    const prev = book.entries[round - 2];
-    if (round % 2 === 0) return botDrawEntry(prev || { text: "A robot dancing in the park" }, actor, book.id, round);
+    if (kind === "drawing") {
+      if (prev.kind === "drawing") {
+        return botRedrawEntry(prev, actor, gLike.vibe, book.id, round, mode);
+      }
+      return botDrawEntry(prev && prev.text ? prev : { text: "A robot dancing in the park" }, actor, book.id, round);
+    }
     return botDescribeEntry(prev || { kind: "drawing", actions: [], botMade: false }, actor, gLike.vibe, book.id, round);
   } catch (err) {
     // Never let an unusual caption or canvas hiccup stall a game.
-    if (round % 2 === 0) {
+    if (kind === "drawing") {
       const fallback = renderBotScene(parseScene("A confused robot dancing in the park"), actor, hashStr(book.id + round));
       return { kind: "drawing", playerId: actor.id, round, img: fallback.img, actions: fallback.actions, scene: fallback.scene, botMade: true };
     }
@@ -12159,11 +12619,13 @@ function refreshOnlineAlert() {
 }
 function onlineWaitingDetailHTML() {
   if (!game) return "";
-  const total = game.players.length;
-  const done = game.players.filter(p => game.doneSet.has(p.id)).length;
+  const active = game.players.filter(p => !p.left && !p.awayOut);
+  const pool = active.length ? active : game.players;
+  const total = pool.length;
+  const done = pool.filter(p => game.doneSet.has(p.id)).length;
   const left = Math.max(0, total - done);
   if (online.paused) return `${done}/${total} ready · paused by the host.`;
-  if (!game.timerSec) return left ? `${done}/${total} ready · relaxed mode advances as soon as everyone sends (away turns skip after a short reconnect grace).` : `${done}/${total} ready · passing the sketchbooks…`;
+  if (!game.timerSec) return left ? `${done}/${total} ready · relaxed mode advances as soon as everyone sends.` : `${done}/${total} ready · passing the sketchbooks…`;
   return left ? `${done}/${total} ready · waiting for ${left} doodler${left === 1 ? "" : "s"} or the shared clock.` : `${done}/${total} ready · passing the sketchbooks…`;
 }
 function onlineWaitingAckHTML() {
@@ -12187,15 +12649,20 @@ function makeOnlineClientGame(view) {
   const players = normalizePlayersForGame(r.players.map(p => ({ ...p, you: p.id === online.myId })));
   const me = players.find(p => p.you);
   if (me) { profile.name = me.name; profile.avatar = me.avatar; saveProfile(); }
+  const gamemode = VALID_GAMEMODES.includes(view.gamemode) ? view.gamemode : ((r.settings && r.settings.gamemode) || "classic");
   return {
     id: view.gameId, code: online.code, date: view.date || Date.now(),
     mode: "online", online: true, players,
+    gamemode,
+    turnKind: view.turnKind || roundKindForMode(gamemode, view.round || 1),
+    waitingMidRound: !!view.waitingMidRound,
+    prevEntry: null,
     totalRounds: view.totalRounds || r.totalRounds || resolveRoundsCount(r.settings.turns, players.length),
     timerSec: r.settings.timer, vibe: r.settings.vibe, pack: r.settings.pack,
     round: view.round || 1,
     books: players.map((p, i) => ({ id: `book_${i}_${p.id}`, ownerId: p.id, entries: [] })),
     phase: "turn", queue: [], queuePos: 0,
-    activeBookIndex: view.bookIndex || 0, activePlayerId: online.myId,
+    activeBookIndex: view.bookIndex >= 0 ? view.bookIndex : -1, activePlayerId: online.myId,
     doneSet: new Set(r.doneIds || []), botDoneSet: new Set(), usedPrompts: new Set(),
     botTimers: [], transitionTimers: [], turnToken: 0, timerHandle: 0,
     deadline: 0, remainingMs: r.settings.timer ? r.settings.timer * 1000 : Infinity,
@@ -12220,11 +12687,14 @@ function applyOnlineRound(view) {
   const r = online.room;
   const isNew = !game || !game.online || game.id !== view.gameId;
   if (isNew) game = makeOnlineClientGame(view);
+  game.gamemode = VALID_GAMEMODES.includes(view.gamemode) ? view.gamemode : (game.gamemode || (r.settings && r.settings.gamemode) || "classic");
   game.round = clamp(+view.round || r.round || 1, 1, game.totalRounds);
+  game.turnKind = view.turnKind || roundKindForMode(game.gamemode, game.round);
+  game.waitingMidRound = !!view.waitingMidRound;
   game.timerSec = r.settings.timer;
   game.vibe = r.settings.vibe; game.pack = r.settings.pack;
   game.activePlayerId = online.myId;
-  game.activeBookIndex = clamp(+view.bookIndex || 0, 0, game.books.length - 1);
+  game.activeBookIndex = view.bookIndex >= 0 ? clamp(+view.bookIndex || 0, 0, game.books.length - 1) : -1;
   game.doneSet = new Set(r.doneIds || []);
   game.lastTickSecond = null;
   online.status = "game";
@@ -12233,20 +12703,29 @@ function applyOnlineRound(view) {
   online.lastDraftJSON = "";
   ideaSeed = hashStr(`${game.id}:${game.round}:${online.myId}`);
 
-  const book = game.books[game.activeBookIndex];
+  const book = game.activeBookIndex >= 0 ? game.books[game.activeBookIndex] : null;
   if (book && view.ownerId) book.ownerId = view.ownerId;
   if (Array.isArray(view.ownChainSoFar) && book) {
     view.ownChainSoFar.slice(0, game.round - 1).forEach((w, idx) => {
-      if (!w || book.entries[idx]) return;
-      const actor = game.players[(game.activeBookIndex + idx) % game.players.length];
-      const e = entryFromWire(w, actor.id, idx + 1);
-      if (e) book.entries[idx] = e;
+      if (!w) return;
+      const er = clamp(+w.round || (idx + 1), 1, game.round);
+      if (book.entries[er - 1]) return;
+      const actor = game.players[(game.activeBookIndex + er - 1) % game.players.length];
+      const pid = w.playerId && game.players.some(p => p.id === w.playerId) ? w.playerId : actor.id;
+      const e = entryFromWire(w, pid, er);
+      if (e) book.entries[er - 1] = e;
     });
   }
-  if (book && game.round > 1 && view.prevEntry) {
-    const prevActor = game.players[(game.activeBookIndex + game.round - 2) % game.players.length];
-    const prev = entryFromWire(view.prevEntry, prevActor.id, game.round - 1);
-    if (prev) book.entries[game.round - 2] = prev;
+  game.prevEntry = null;
+  if (view.prevEntry) {
+    const pr = clamp(+view.prevEntry.round || Math.max(1, game.round - 1), 1, game.totalRounds);
+    const fallbackActor = book ? game.players[(game.activeBookIndex + pr - 1) % game.players.length] : game.players[0];
+    const pid = view.prevEntry.playerId && game.players.some(p => p.id === view.prevEntry.playerId) ? view.prevEntry.playerId : fallbackActor.id;
+    const prev = entryFromWire(view.prevEntry, pid, pr);
+    if (prev) {
+      game.prevEntry = prev;
+      if (book && !book.entries[pr - 1]) book.entries[pr - 1] = prev;
+    }
   }
   if (book && view.ownEntry) {
     const mine = entryFromWire(view.ownEntry, online.myId, game.round);
@@ -12271,14 +12750,9 @@ function applyOnlineRound(view) {
 
 function mountOnlineTurnInputs(draft) {
   if (!game || !game.online || game.phase !== "turn") return;
-  if (game.round % 2 === 0) {
-    const canvas = document.getElementById("drawCanvas");
-    if (canvas) {
-      editor = new DrawingEditor(canvas, { onChange: syncEditorUI });
-      if (draft && draft.kind === "drawing" && Array.isArray(draft.actions) && draft.actions.length) {
-        editor.loadActions(sanitizeActions(draft.actions));
-      }
-    }
+  const kind = game.turnKind || roundKindForMode(game.gamemode, game.round);
+  if (kind === "drawing") {
+    mountEditorForCurrentTurn(draft);
   } else {
     const input = document.getElementById("turnText");
     if (input && draft && draft.kind === "text" && draft.text) input.value = String(draft.text).slice(0, MAX_TEXT);
@@ -12379,20 +12853,27 @@ async function buildOnlineGameRecap(wire, token) {
   stopSlideshow();
   const players = normalizePlayersForGame(wire.players.slice(0, MAX_PLAYERS_ONLINE).map(p => ({ ...p, you: p.id === online.myId })));
   const totalRounds = clamp(+wire.totalRounds || 4, 1, 12);
+  const gamemode = VALID_GAMEMODES.includes(wire.gamemode) ? wire.gamemode : "classic";
+  const validIds = new Set(players.map(p => p.id));
+  const rawBooks = wire.books.length ? wire.books : players.map(p => ({ ownerId: p.id, entries: [] }));
   const books = [];
   let ops = 0;
-  for (let i = 0; i < players.length; i++) {
-    const rawBook = wire.books[i] || {};
+  for (let i = 0; i < rawBooks.length; i++) {
+    const rawBook = rawBooks[i] || {};
+    const ownerId = rawBook.ownerId && validIds.has(rawBook.ownerId) ? rawBook.ownerId : players[i % players.length].id;
+    const ownerIdx = Math.max(0, players.findIndex(p => p.id === ownerId));
     const rawEntries = Array.isArray(rawBook.entries) ? rawBook.entries : [];
     const entries = [];
     for (let j = 0; j < Math.min(totalRounds, rawEntries.length); j++) {
-      const actor = players[(i + j) % players.length];
       const w = rawEntries[j];
-      let e = entryFromWire(w, actor.id, j + 1);
+      const er = w && +w.round ? clamp(Math.floor(+w.round), 1, totalRounds) : (j + 1);
+      const fallbackActor = players[(ownerIdx + er - 1) % players.length];
+      const pid = w && w.playerId && validIds.has(w.playerId) ? w.playerId : fallbackActor.id;
+      let e = entryFromWire(w, pid, er);
       if (!e) {
-        e = j % 2 === 0
-          ? { kind: "text", playerId: actor.id, round: j + 1, text: "A mysterious missing page", timedOut: true }
-          : ensureEntryImage({ kind: "drawing", playerId: actor.id, round: j + 1, actions: [], timedOut: true });
+        e = roundKindForMode(gamemode, er) === "text"
+          ? { kind: "text", playerId: pid, round: er, text: "A mysterious missing page", timedOut: true }
+          : ensureEntryImage({ kind: "drawing", playerId: pid, round: er, actions: [], timedOut: true });
       }
       entries.push(e);
       if ((e && e.kind === "drawing" && !e.skipped) || ++ops % 3 === 0) {
@@ -12400,12 +12881,12 @@ async function buildOnlineGameRecap(wire, token) {
         if (token !== onlineRecapToken) return;
       }
     }
-    books.push({ id: `book_${i}_${players[i].id}`, ownerId: players[i].id, entries });
+    books.push({ id: `book_${i}_${ownerId}`, ownerId, entries });
   }
   if (token !== onlineRecapToken || !books.length) return;
   game = {
     id: String(wire.id || uid("game")), code: wire.code || online.code, date: +wire.date || Date.now(),
-    mode: "online", online: true, players, totalRounds,
+    mode: "online", online: true, gamemode, players, totalRounds,
     timerSec: VALID_TIMERS.includes(+wire.timerSec) ? +wire.timerSec : 0,
     vibe: wire.vibe || "classic", pack: wire.pack || "mix",
     round: totalRounds, books, phase: "done",
@@ -12604,6 +13085,61 @@ function onlineRecapRoomActionsHTML() {
     : `<button class="btn btn-sm btn-purple" type="button" data-action="online-ready">${icon("check")} Ready for another</button>`;
 }
 
+function animFramesForBook(book, limit = Infinity) {
+  if (!book || !Array.isArray(book.entries)) return [];
+  return book.entries.slice(0, limit).filter(e => e && e.kind === "drawing" && !e.skipped && (ensureEntryImage(e), safeImageSrc(e.img)));
+}
+function animPlayerHTML(g, book, shown) {
+  if (!g || g.gamemode !== "animation") return "";
+  const frames = animFramesForBook(book, shown);
+  if (frames.length < 2) return "";
+  const idx = clamp((recap && recap.flipFrame) || 0, 0, frames.length - 1);
+  const playing = !!(recap && recap.flipTimer);
+  const author = recapPlayer(frames[idx].playerId);
+  return `<div class="panel anim-player" id="animPlayer">
+    <div class="spread">
+      <div class="row" style="gap:8px">
+        <span class="badge badge-purple">${icon("play")} Flipbook</span>
+        <span class="tiny muted" id="animPlayerLabel">Frame ${idx + 1} / ${frames.length} · ${esc(author.name)}</span>
+      </div>
+      <button class="btn btn-sm ${playing ? "btn-purple" : "btn-primary"}" id="animToggleBtn" type="button" data-action="toggle-flipbook">${icon(playing ? "pause" : "play")} ${playing ? "Pause animation" : "Play animation"}</button>
+    </div>
+    <div class="anim-player-stage"><img id="animPlayerImg" src="${safeImageSrc(frames[idx].img)}" alt="Animation frame ${idx + 1}"></div>
+  </div>`;
+}
+function stopFlipbook() {
+  if (recap && recap.flipTimer) { clearInterval(recap.flipTimer); recap.flipTimer = 0; }
+}
+function toggleFlipbook() {
+  if (!recap) return;
+  if (recap.flipTimer) { stopFlipbook(); renderRecap(); return; }
+  const bi = recap.bookIndex || 0;
+  const book = recap.game.books[bi];
+  const shown = isLiveOnlineRecap() ? onlinePresentationInfo().shown : revealedCount(bi);
+  const frames = animFramesForBook(book, shown);
+  if (frames.length < 2) return;
+  recap.flipFrame = ((recap.flipFrame || 0) + 1) % frames.length;
+  const paint = () => {
+    const img = document.getElementById("animPlayerImg");
+    const lbl = document.getElementById("animPlayerLabel");
+    if (!img || !lbl) { stopFlipbook(); return; }
+    const fIdx = recap.flipFrame % frames.length;
+    const f = frames[fIdx];
+    const a = recapPlayer(f.playerId);
+    img.src = safeImageSrc(f.img);
+    img.alt = `Animation frame ${fIdx + 1}`;
+    lbl.textContent = `Frame ${fIdx + 1} / ${frames.length} · ${a.name}`;
+  };
+  const btn = document.getElementById("animToggleBtn");
+  if (btn) { btn.classList.remove("btn-primary"); btn.classList.add("btn-purple"); btn.innerHTML = `${icon("pause")} Pause animation`; }
+  paint();
+  recap.flipTimer = setInterval(() => {
+    if (!recap || screen !== "recap") { stopFlipbook(); return; }
+    recap.flipFrame = (recap.flipFrame + 1) % frames.length;
+    paint();
+  }, 450);
+}
+
 function renderOnlineRecap() {
   const g = recap.game, books = g.books;
   const info = onlinePresentationInfo();
@@ -12688,7 +13224,7 @@ function renderOnlineRecap() {
           ${avatarDisc(owner.avatar, "", `${owner.name}'s avatar`)}
           <div style="min-width:0">
             <div style="font-weight:900">${esc(owner.name)}'s chain</div>
-            <div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px">${firstEntry && firstEntry.skipped ? "The opening page was skipped" : `Started with: “${esc(firstEntry && firstEntry.text || "…")}”`}</div>
+            <div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px">${firstEntry && firstEntry.skipped ? "The opening page was skipped" : firstEntry && firstEntry.kind === "drawing" ? "Started with a drawing" : `Started with: “${esc(firstEntry && firstEntry.text || "…")}”`}</div>
           </div>
         </div>
         <div class="row wrap" style="gap:6px">
@@ -12696,6 +13232,7 @@ function renderOnlineRecap() {
           <span class="tiny muted">${shown} / ${len} steps</span>
         </div>
       </div>
+      ${animPlayerHTML(g, book, shown)}
       <ol class="timeline">${items}</ol>
       ${allShownHere ? `<p class="chain-end-note">${icon("check")} End of ${esc(owner.name)}'s chain${bi < books.length - 1 ? (isHost ? " · click Next chain when ready" : ` · waiting for ${esc(host.name)}`) : ""}</p>` : ""}
     </div>
@@ -12728,8 +13265,9 @@ function renderRecap() {
   const tabs = books.map((b, i) => {
     const p = recapPlayer(b.ownerId);
     const first = b.entries[0];
+    const firstLine = first && first.kind === "drawing" ? "Drawing chain" : (first && first.text || "Untitled chain");
     return `<button type="button" class="book-tab ${i === bi ? "active" : ""}" data-action="book-tab" data-index="${i}" aria-pressed="${i === bi}">
-      ${avatarDisc(p.avatar, "sm")}<span><strong>${esc(p.name)}</strong><span class="first-line">${esc(first && first.text || "Untitled chain")}</span></span>
+      ${avatarDisc(p.avatar, "sm")}<span><strong>${esc(p.name)}</strong><span class="first-line">${esc(firstLine)}</span></span>
     </button>`;
   }).join("");
 
@@ -12766,7 +13304,7 @@ function renderRecap() {
           ${avatarDisc(owner.avatar, "", `${owner.name}'s avatar`)}
           <div style="min-width:0">
             <div style="font-weight:900">${esc(owner.name)}'s chain</div>
-            <div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px">Started with: “${esc(firstEntry && firstEntry.text || "…")}”</div>
+            <div class="tiny muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:520px">${firstEntry && firstEntry.skipped ? "The opening page was skipped" : firstEntry && firstEntry.kind === "drawing" ? "Started with a drawing" : `Started with: “${esc(firstEntry && firstEntry.text || "…")}”`}</div>
           </div>
         </div>
         <div class="row wrap" style="gap:6px">
@@ -12774,6 +13312,7 @@ function renderRecap() {
           <span class="tiny muted">${Math.min(shown, len)} / ${len} steps</span>
         </div>
       </div>
+      ${animPlayerHTML(g, book, shown)}
       <ol class="timeline">${items}</ol>
       <div class="reveal-controls">${controls}</div>
       <div class="book-nav">
@@ -12788,6 +13327,7 @@ function renderRecap() {
 
 function stopSlideshow() {
   if (recap && recap.autoTimer) { clearInterval(recap.autoTimer); recap.autoTimer = 0; }
+  stopFlipbook();
 }
 function revealNext(sound = true) {
   if (!recap || isLiveOnlineRecap()) return;
@@ -12806,6 +13346,7 @@ function revealAll() {
 function selectBook(index, reset = false) {
   if (!recap || isLiveOnlineRecap()) return;
   stopSlideshow();
+  recap.flipFrame = 0;
   const n = recap.game.books.length;
   recap.bookIndex = clamp(+index || 0, 0, n - 1);
   if (reset || recap.revealedByBook[recap.bookIndex] == null) recap.revealedByBook[recap.bookIndex] = recap.fromHistory && !reset ? recap.game.books[recap.bookIndex].entries.length : 1;
@@ -12881,7 +13422,7 @@ async function saveAlbumFromGame(g) {
       books.push({ ownerId: b.ownerId, entries });
     }
     const album = {
-      id: g.id, date: g.date || Date.now(), mode: g.mode, totalRounds: g.totalRounds,
+      id: g.id, date: g.date || Date.now(), mode: g.mode, gamemode: g.gamemode || "classic", totalRounds: g.totalRounds,
       players: g.players.map(p => ({ id: p.id, name: p.name, avatar: p.avatar, bot: !!p.bot, you: !!p.you, left: !!p.left, persona: p.persona, blurb: p.blurb, accent: p.accent })),
       books
     };
@@ -12925,6 +13466,7 @@ function openAlbum(id) {
   if (!books.length) { toast("That album could not be opened.", true); return; }
   const loaded = {
     id: album.id, code: "SAVED", date: album.date || Date.now(), mode: album.mode || "solo",
+    gamemode: VALID_GAMEMODES.includes(album.gamemode) ? album.gamemode : "classic",
     players, totalRounds: clamp(+album.totalRounds || Math.max(...books.map(b => b.entries.length)), 1, 20),
     timerSec: 0, vibe: "classic", pack: "mix", books, saved: true
   };
@@ -12978,10 +13520,11 @@ function openHelpModal() {
       <div class="help-step"><span class="step-num">2</span><div><h3>Draw, then describe, then draw…</h3><p>Every round each book moves one seat clockwise. Even rounds show only the latest sentence to draw; odd rounds show only the latest drawing to caption.</p></div></div>
       <div class="help-step"><span class="step-num">3</span><div><h3>Enjoy the animated reveal</h3><p>At the end, open each player's chain, reveal it step by step, replay stroke animations, or download your favourite PNGs.</p></div></div>
       <div class="subpanel small">
+        <strong>Game modes:</strong> Pick <strong>Normal</strong> (classic telephone), <strong>Knock-Off</strong> (draw → redraw), <strong>Animation</strong> (onion-skin flipbook), <strong>Secret</strong> (blind ink), <strong>Sandwich</strong> (prompt → draw → redraw → describe), or <strong>Add-On</strong> (collaborative canvas).<br><br>
         <strong>Solo + bots:</strong> You take one turn per round while offline bots complete the rest. Bots parse prompt keywords into doodles and use colour, shape and detail clues — never earlier hidden prompts — when captioning your art.<br><br>
         <strong>Online rooms:</strong> Choose <strong>Online</strong>, then <strong>Create online room</strong> and share the 6-character code or invite link (2–${MAX_PLAYERS_ONLINE} players; the host can add doodle bots). Everyone plays at once on their own device, books rotate clockwise each round, and the host presents the final album step by step while everyone else follows the same reveal.<br><br>
-        <strong>Pass &amp; play:</strong> Two to eight people can share one screen, with optional bot guests. Hand the device over only when the privacy screen names the next player.<br><br>
-        <strong>Timers &amp; early submit:</strong> Send as soon as you're happy; once everyone is in, the next round starts right away. At 0:00 your current text or canvas is sent automatically (online drafts also checkpoint as you work). Local dialogs pause Solo / Pass &amp; play; online rounds share the host's clock, and the host can pause the round for everyone from the menu. Brief dropouts reconnect automatically; if someone stays away, their latest draft is kept or their turn is marked skipped—never replaced by a bot—so the room keeps moving.
+        <strong>Pass &amp; play:</strong> Two to twelve people can share one screen, with optional bot guests. Hand the device over only when the privacy screen names the next player.<br><br>
+        <strong>Timers &amp; early submit:</strong> Send as soon as you're happy; once everyone is in, the next round starts right away. At 0:00 your current text or canvas is sent automatically (online drafts also checkpoint as you work). Local dialogs pause Solo / Pass &amp; play; online rounds share the host's clock, and the host can pause the round for everyone from the menu. Brief dropouts reconnect automatically; if someone leaves or stays away, their latest draft is kept and they are cut out of the rotation loop—never replaced by a bot—so the next player inherits the previous person's prompt or drawing.
       </div>
     </div>`,
     footer: `<button class="btn btn-ghost" type="button" data-action="open-about">Controls &amp; credits</button><button class="btn btn-primary" type="button" data-action="close-modal">Got it!</button>`
@@ -13295,6 +13838,15 @@ document.addEventListener("click", e => {
       settings.mode = ["online", "pass", "solo"].includes(el.dataset.value) ? el.dataset.value : "solo";
       online.error = "";
       saveSettings(); renderHome(); break;
+    case "set-gamemode": {
+      const gm = el.dataset.value;
+      if (VALID_GAMEMODES.includes(gm)) {
+        settings.gamemode = gm; saveSettings();
+        if (screen === "lobby") { if (lobby && lobby.online && online.isHost) online.hostSyncSettings(); else renderLobby(); }
+        else if (screen === "home") renderHome();
+      }
+      break;
+    }
     case "set-timer": {
       const v = +el.dataset.value;
       if (VALID_TIMERS.includes(v)) {
@@ -13442,6 +13994,7 @@ document.addEventListener("click", e => {
     case "reveal-next": revealNext(true); break;
     case "reveal-all": stopSlideshow(); revealAll(); break;
     case "auto-reveal": toggleSlideshow(); break;
+    case "toggle-flipbook": toggleFlipbook(); break;
     case "play-again": playAgain(); break;
     case "back-lobby": backToLobby(); break;
     case "view-drawing": openDrawingModal(el.dataset.book, el.dataset.entry, el.dataset.replay === "1"); break;
